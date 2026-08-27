@@ -32,7 +32,6 @@ import {
   DefaultNamespace,
   LabelCluster,
   LabelClusterMachine,
-  LabelDisabled,
   LabelHostname,
   LabelMachine,
   LabelMachineSet,
@@ -52,10 +51,11 @@ import TAlert from '@/components/TAlert.vue'
 import TInput from '@/components/TInput/TInput.vue'
 import Tooltip from '@/components/Tooltip/Tooltip.vue'
 import { useClusterPermissions, usePermissions } from '@/methods/auth'
-import { isConfigPatchDisabled } from '@/methods/config-patch'
+import { applyConfigPatchFields, isConfigPatchDisabled } from '@/methods/config-patch'
 import { machineSetTitle, sortMachineSetIds } from '@/methods/machineset'
 import { useResourceWatch } from '@/methods/useResourceWatch'
 import { showError } from '@/notification'
+import GitHubImportModal from '@/views/Config/components/GitHubImportModal.vue'
 
 type Props = {
   patchId: string
@@ -102,6 +102,38 @@ const weight = ref(0)
 const invalidWeight = computed(() => weight.value < MIN_WEIGHT || weight.value > MAX_WEIGHT)
 
 const config = ref('')
+
+const importModalOpen = ref(false)
+// Set on a completed Apply only (never on dialog-open or Cancel) — gates whether
+// saveConfig() writes the provenance annotation. Never cleared by further hand-edits;
+// it records "this session imported from GitHub at least once," not "the content still
+// matches what was imported."
+const importUsedThisSession = ref(false)
+const importProvenance = ref<{ repo: string; path: string; sha: string } | null>(null)
+// Cosmetic only: hides the inline "Imported from..." note once the operator edits
+// further, so it never claims the live content still matches the imported file.
+const showImportBanner = ref(false)
+let suppressNextImportBannerClear = false
+
+const onImportApply = (
+  content: string,
+  provenance: { repo: string; path: string; sha: string },
+) => {
+  suppressNextImportBannerClear = true
+  config.value = content
+  importUsedThisSession.value = true
+  importProvenance.value = provenance
+  showImportBanner.value = true
+}
+
+watch(config, () => {
+  if (suppressNextImportBannerClear) {
+    suppressNextImportBannerClear = false
+    return
+  }
+
+  showImportBanner.value = false
+})
 
 const patchId = computed(() =>
   !invalidWeight.value ? initialPatchId.replace(/^\d+-/, `${weight.value}-`) : initialPatchId,
@@ -296,27 +328,14 @@ const saveConfig = async () => {
     spec: {},
   }
 
-  currentPatch.metadata.annotations ??= {}
-  currentPatch.metadata.labels ??= {}
-  currentPatch.spec.data = config.value
-
-  if (patchName.value) {
-    currentPatch.metadata.annotations[ConfigPatchName] = patchName.value
-  } else {
-    delete currentPatch.metadata.annotations[ConfigPatchName]
-  }
-
-  if (patchDescription.value) {
-    currentPatch.metadata.annotations[ConfigPatchDescription] = patchDescription.value
-  } else {
-    delete currentPatch.metadata.annotations[ConfigPatchDescription]
-  }
-
-  if (patchEnabled.value) {
-    delete currentPatch.metadata.labels[LabelDisabled]
-  } else {
-    currentPatch.metadata.labels[LabelDisabled] = ''
-  }
+  applyConfigPatchFields(currentPatch, {
+    data: config.value,
+    name: patchName.value,
+    description: patchDescription.value,
+    enabled: patchEnabled.value,
+    importedFrom:
+      importUsedThisSession.value && importProvenance.value ? importProvenance.value : undefined,
+  })
 
   saving.value = true
 
@@ -357,6 +376,10 @@ watch(
     } else {
       weight.value = 500
     }
+
+    importUsedThisSession.value = false
+    importProvenance.value = null
+    showImportBanner.value = false
 
     if (!patch) {
       patchName.value = 'User defined patch'
@@ -428,6 +451,23 @@ watch(
           </template>
         </Tooltip>
       </div>
+      <div
+        v-if="!configPatchLoading && canManageConfigPatches"
+        class="mb-2 flex items-center gap-3"
+      >
+        <p
+          v-if="showImportBanner && importProvenance"
+          class="flex-1 truncate text-xs text-naturals-n8"
+        >
+          Imported from {{ importProvenance.repo }}#{{ importProvenance.path }}@{{
+            importProvenance.sha.slice(0, 7)
+          }}
+        </p>
+        <div v-else class="flex-1"></div>
+        <TButton size="xs" variant="subtle" @click="importModalOpen = true">
+          Import from GitHub
+        </TButton>
+      </div>
       <div class="font-sm flex-1 overflow-y-hidden rounded bg-naturals-n1 px-2 py-3">
         <div v-if="configPatchLoading" class="flex h-full w-full items-center justify-center">
           <TSpinner class="h-6 w-6" />
@@ -443,6 +483,13 @@ watch(
         />
       </div>
     </PageContainer>
+
+    <GitHubImportModal
+      v-if="canManageConfigPatches"
+      v-model:open="importModalOpen"
+      :current-content="config"
+      @apply="onImportApply"
+    />
     <div
       class="flex h-16 shrink-0 items-center gap-4 border-t border-naturals-n4 bg-naturals-n1 px-5 py-3"
     >

@@ -18,6 +18,7 @@ import type { ClusterMachineStatusSpec, ConfigPatchSpec } from '@/api/omni/specs
 import {
   ClusterMachineStatusType,
   ConfigPatchDescription,
+  ConfigPatchImportedFrom,
   ConfigPatchName,
   ConfigPatchType,
   DefaultNamespace,
@@ -37,6 +38,7 @@ import TSpinner from '@/components/Spinner/TSpinner.vue'
 import TStatus from '@/components/Status/TStatus.vue'
 import TAlert from '@/components/TAlert.vue'
 import TInput from '@/components/TInput/TInput.vue'
+import Tooltip from '@/components/Tooltip/Tooltip.vue'
 import { TCommonStatuses } from '@/constants'
 import { useClusterPermissions, usePermissions } from '@/methods/auth'
 import { isConfigPatchDisabled, setConfigPatchDisabled } from '@/methods/config-patch'
@@ -120,6 +122,9 @@ interface RouteItem {
   id: string
   description?: string
   disabled: boolean
+  // Point-in-time record of where this patch was last imported from — not a live
+  // "still matches GitHub" guarantee, since a hand-edit after import doesn't clear it.
+  importedFrom?: string
 }
 
 const patchTypeCluster = 'Cluster'
@@ -189,6 +194,7 @@ const routes = computed(() => {
       id: item.metadata.id!,
       description: item.metadata.annotations?.[ConfigPatchDescription],
       disabled: isConfigPatchDisabled(item.metadata.labels),
+      importedFrom: item.metadata.annotations?.[ConfigPatchImportedFrom],
     }
 
     const labels = item.metadata.labels || {}
@@ -356,6 +362,13 @@ const toggleDisabled = async (item: RouteItem) => {
                   />
 
                   <TStatus v-if="item.disabled" :title="TCommonStatuses.DISABLED" />
+
+                  <Tooltip
+                    v-if="item.importedFrom"
+                    :description="`Imported from ${item.importedFrom}`"
+                  >
+                    <TIcon icon="external-link" class="size-3.5 shrink-0 text-naturals-n8" />
+                  </Tooltip>
                 </div>
 
                 <WordHighlighter
