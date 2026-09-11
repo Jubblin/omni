@@ -87,6 +87,7 @@ export const ResourceManagedByClusterTemplates = "omni.sidero.dev/managed-by-clu
 export const ResourceManagedByGitopsTools = "omni.sidero.dev/managed-by-gitops-tools";
 export const ConfigPatchName = "name";
 export const ConfigPatchDescription = "description";
+export const ConfigPatchImportedFrom = "omni.sidero.dev/imported-from";
 export const KubernetesManifestName = "name";
 export const ClusterLocked = "omni.sidero.dev/cluster-locked";
 export const ClusterImportIsInProgress = "omni.sidero.dev/cluster-import-is-in-progress";

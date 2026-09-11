@@ -11,3 +11,10 @@ hack/generate-certs/certs
 hack/compose/docker-compose.override.yml
 go.work.sum
 frontend/node_modules
+
+# ── termic: multi-repo member dirs (managed) ──
+/omni-headlamp-plugin
+# ── /termic ──
+
+# llm-wiki local wiki
+.wiki/

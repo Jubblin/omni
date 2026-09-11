@@ -1,0 +1,30 @@
+// Primary supported path: `.devcontainer/run.sh`, which drives Apple's native
+// `container` CLI (https://github.com/apple/container) directly — no Docker.
+// This file is provided for editors that understand devcontainer.json, but
+// VS Code's Dev Containers extension talks to a Docker-compatible daemon by
+// default; pointing it at Apple's `container` CLI (dev.containers.dockerPath)
+// is untested here. If it doesn't pick this up, use `.devcontainer/run.sh`.
+{
+  "name": "omni (Go 1.26.7 + Node 24, Apple container)",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "workspaceFolder": "/workspace",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
+  "mounts": [
+    "source=omni-go-pkg-mod,target=/go/pkg/mod,type=volume",
+    "source=omni-go-build-cache,target=/root/.cache/go-build,type=volume",
+    "source=omni-frontend-node-modules,target=/workspace/frontend/node_modules,type=volume"
+  ],
+  "postCreateCommand": "cd frontend && npm ci",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "golang.go",
+        "Vue.volar",
+        "dbaeumer.vscode-eslint",
+        "esbenp.prettier-vscode"
+      ]
+    }
+  }
+}
