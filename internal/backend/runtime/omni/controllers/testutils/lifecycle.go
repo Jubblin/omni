@@ -35,7 +35,7 @@ const (
 // NewImageFactoryClients builds an image factory client set with a single primary factory at the test
 // host, backed by the given state (used to resolve the per-Talos-version factory via ForTalosVersion).
 func NewImageFactoryClients(t *testing.T, st state.State) *imagefactory.Clients {
-	c, err := imagefactory.NewClient("https://"+testImageFactoryHost, "", "")
+	c, err := imagefactory.NewClient("https://"+testImageFactoryHost, imagefactory.Auth{})
 	require.NoError(t, err)
 
 	return imagefactory.NewClients(st, c)
@@ -72,7 +72,7 @@ func (p *FakeKubernetesProvider) GetKubernetesClientset(context.Context, string)
 func NewFakeKubernetesClientset(nodeNames ...string) *fake.Clientset {
 	objects := make([]k8sruntime.Object, 0, len(nodeNames))
 	for _, name := range nodeNames {
-		objects = append(objects, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})
+		objects = append(objects, &corev1.Node{Name: name})
 	}
 
 	clientset := fake.NewSimpleClientset(objects...)

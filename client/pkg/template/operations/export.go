@@ -229,9 +229,7 @@ func transformMachineSetNodeToModel(machineSetNode *omni.MachineSetNode, kernelA
 	}
 
 	machine := models.Machine{
-		Meta: models.Meta{
-			Kind: models.KindMachine,
-		},
+		Kind:        models.KindMachine,
 		Name:        models.MachineID(machineSetNode.Metadata().ID()),
 		Descriptors: getUserDescriptors(machineSetNode),
 		Locked:      locked,
@@ -361,9 +359,7 @@ func transformMachineSetToModel(machineSet *omni.MachineSet, nodes []*omni.Machi
 	}
 
 	return models.MachineSet{
-		Meta: models.Meta{
-			Kind: kind,
-		},
+		Kind:            kind,
 		Name:            name,
 		Descriptors:     getUserDescriptors(machineSet),
 		BootstrapSpec:   bootstrapSpec,
@@ -409,9 +405,7 @@ func transformClusterToModel(cluster *omni.Cluster, patches []*omni.ConfigPatch,
 	}
 
 	return models.Cluster{
-		Meta: models.Meta{
-			Kind: models.KindCluster,
-		},
+		Kind:        models.KindCluster,
 		Name:        cluster.Metadata().ID(),
 		Descriptors: getUserDescriptors(cluster),
 		Kubernetes: models.KubernetesCluster{
@@ -584,7 +578,8 @@ func transformManifestsToModels(manifests []*omni.KubernetesManifestGroup) (mode
 		return nil, nil
 	}
 
-	// sort by resource ID to preserve the original weight ordering
+	// sort by resource ID (which is name-based) for a deterministic, stable export order;
+	// manifest apply order doesn't depend on declaration order, so this doesn't need to match the original list order
 	slices.SortFunc(manifests, func(a, b *omni.KubernetesManifestGroup) int {
 		return strings.Compare(a.Metadata().ID(), b.Metadata().ID())
 	})

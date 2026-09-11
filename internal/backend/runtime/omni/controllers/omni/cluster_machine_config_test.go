@@ -57,8 +57,8 @@ func registerClusterMachineConfigControllers(t *testing.T) testutils.TestFunc {
 
 // createConfigTestCluster creates everything the ClusterMachineConfigController reads for a cluster
 // of one control plane and the requested number of workers. The control plane comes first in the
-// returned machines.
-func createConfigTestCluster(ctx context.Context, t *testing.T, st state.State, clusterName string, workers int, talosVersion string) (
+// returned machines. The extra machine options are applied to every created ClusterMachine.
+func createConfigTestCluster(ctx context.Context, t *testing.T, st state.State, clusterName string, workers int, talosVersion string, machineOptions ...options.MockOption) (
 	*omni.Cluster, []*omni.ClusterMachine,
 ) {
 	const controlPlanes = 1
@@ -117,11 +117,13 @@ func createConfigTestCluster(ctx context.Context, t *testing.T, st state.State, 
 		ctx, t, st,
 		options.IDs(ids),
 		options.ItemOptions(
-			options.Modify(func(res *omni.ClusterMachine) error {
-				res.TypedSpec().Value.KubernetesVersion = cluster.TypedSpec().Value.KubernetesVersion
+			append([]options.MockOption{
+				options.Modify(func(res *omni.ClusterMachine) error {
+					res.TypedSpec().Value.KubernetesVersion = cluster.TypedSpec().Value.KubernetesVersion
 
-				return nil
-			}),
+					return nil
+				}),
+			}, machineOptions...)...,
 		),
 	)
 
@@ -269,15 +271,19 @@ func TestClusterMachineConfigGeneratePreserveFeatures(t *testing.T) {
 	testutils.WithRuntime(
 		ctx, t, testutils.TestOptions{}, registerClusterMachineConfigControllers(t),
 		func(ctx context.Context, tc testutils.TestContext) {
-			_, machines := createConfigTestCluster(ctx, t, tc.State, "talos-default-old", 1, "1.2.0")
+			// The annotations are set when the machines are created. If they were set with a
+			// later update, they would sporadically be missed: the controller does not
+			// re-generate the config when the cluster machine itself is updated, because in
+			// production, it is never updated in place after it is created.
+			_, machines := createConfigTestCluster(
+				ctx, t, tc.State, "talos-default-old", 1, "1.2.0",
+				options.Modify(func(res *omni.ClusterMachine) error {
+					res.Metadata().Annotations().Set(omni.PreserveApidCheckExtKeyUsage, "")
+					res.Metadata().Annotations().Set(omni.PreserveDiskQuotaSupport, "")
 
-			_, err := safe.StateUpdateWithConflicts(ctx, tc.State, machines[0].Metadata(), func(res *omni.ClusterMachine) error {
-				res.Metadata().Annotations().Set(omni.PreserveApidCheckExtKeyUsage, "")
-				res.Metadata().Annotations().Set(omni.PreserveDiskQuotaSupport, "")
-
-				return nil
-			}, state.WithUpdateOwner(rmock.GetOwner[*omni.ClusterMachine]()))
-			require.NoError(t, err)
+					return nil
+				}),
+			)
 
 			rtestutils.AssertResource(ctx, t, tc.State, machines[0].Metadata().ID(), func(res *omni.ClusterMachineConfig, assertions *assert.Assertions) {
 				assertions.True(machineConfigOf(t, res).Machine().Features().DiskQuotaSupportEnabled())
@@ -594,6 +600,7 @@ func assertFinalConfigFeatures(t *testing.T, finalConfig config.Provider, initia
 	case "1.12.1":
 	case "1.13.1":
 	case "1.14.1":
+	case "1.15.1":
 	default:
 		t.Fatalf("untested initial version: %s", initialVersion)
 	}
@@ -789,4 +796,77 @@ func TestClusterMachineConfigInstallDiskOverride(t *testing.T) {
 			)
 		})
 	}
+}
+
+// TestClusterMachineConfigRegistryAuthFollowsRunningVersion checks that the image factory registry auth
+// document is generated when both the Talos version the machine runs and the one it installs support it,
+// regardless of the version the cluster was created with.
+func TestClusterMachineConfigRegistryAuthFollowsRunningVersion(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	t.Cleanup(cancel)
+
+	testutils.WithRuntime(
+		ctx, t, testutils.TestOptions{}, registerClusterMachineConfigControllers(t),
+		func(ctx context.Context, tc testutils.TestContext) {
+			const factoryHost = "factory.example.com"
+
+			auth := omni.NewImageFactoryAuth("https://" + factoryHost)
+			auth.TypedSpec().Value.Username = "omni"
+			auth.TypedSpec().Value.Password = "secret"
+			require.NoError(t, tc.State.Create(ctx, auth))
+
+			// created at 1.11, which does not know the registry auth document
+			_, machines := createConfigTestCluster(ctx, t, tc.State, "registry-auth", 0, "1.11.0")
+			machineID := machines[0].Metadata().ID()
+
+			setVersions := func(running, target string) {
+				rmock.Mock[*omni.MachineConfigGenOptions](ctx, t, tc.State, options.WithID(machineID), options.Modify(func(res *omni.MachineConfigGenOptions) error {
+					res.TypedSpec().Value.TalosVersion = running
+					res.TypedSpec().Value.InstallImage.TalosVersion = target
+
+					return nil
+				}))
+			}
+
+			assertRegistryAuth := func(installVersion string, expectDocument bool) {
+				rtestutils.AssertResource(ctx, t, tc.State, machineID, func(res *omni.ClusterMachineConfig, assertions *assert.Assertions) {
+					cfg := machineConfigOf(t, res)
+
+					assertions.Contains(cfg.Machine().Install().Image(), ":v"+installVersion)
+
+					registryAuth, ok := cfg.RegistryAuthConfigs()[factoryHost]
+					if !expectDocument {
+						assertions.False(ok, "unexpected registry auth for %q", factoryHost)
+
+						return
+					}
+
+					if assertions.True(ok, "no registry auth for %q", factoryHost) {
+						assertions.Equal("omni", registryAuth.Username())
+						assertions.Equal("secret", registryAuth.Password())
+					}
+				})
+			}
+
+			assertRegistryAuth("1.11.0", false)
+
+			// not installed yet, the target version decides
+			setVersions("", "1.12.0")
+			assertRegistryAuth("1.12.0", true)
+
+			// upgrade to 1.12: the machine still runs 1.11, no document yet
+			setVersions("1.11.0", "1.12.0")
+			assertRegistryAuth("1.12.0", false)
+
+			// the machine runs 1.12 now, the document is added although the cluster was created at 1.11
+			setVersions("1.12.0", "1.12.0")
+			assertRegistryAuth("1.12.0", true)
+
+			// downgrade back to 1.11: the document must not reach the 1.11 install
+			setVersions("1.12.0", "1.11.0")
+			assertRegistryAuth("1.11.0", false)
+		},
+	)
 }

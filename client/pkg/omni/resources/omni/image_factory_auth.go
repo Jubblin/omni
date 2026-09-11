@@ -31,7 +31,7 @@ const (
 	ImageFactoryAuthType = resource.Type("ImageFactoryAuths.omni.sidero.dev")
 )
 
-// ImageFactoryAuth resource returns current auth credentials for the image factory.
+// ImageFactoryAuth resource holds the credentials Omni uses to authenticate against an image factory.
 type ImageFactoryAuth = typed.Resource[ImageFactoryAuthSpec, ImageFactoryAuthExtension]
 
 // ImageFactoryAuthSpec wraps specs.ImageFactoryAuthSpec.
@@ -52,5 +52,6 @@ func (ImageFactoryAuthExtension) ResourceDefinition() meta.ResourceDefinitionSpe
 				JSONPath: "{.username}",
 			},
 		},
+		Sensitivity: meta.Sensitive,
 	}
 }

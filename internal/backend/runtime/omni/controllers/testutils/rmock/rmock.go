@@ -435,7 +435,8 @@ func init() {
 
 	addDefaults(func(ctx context.Context, st state.State, res *omni.MachineStatusSnapshot) error {
 		res.TypedSpec().Value.MachineStatus = &machine.MachineStatusEvent{
-			Stage: machine.MachineStatusEvent_RUNNING,
+			Stage:  machine.MachineStatusEvent_RUNNING,
+			Status: &machine.MachineStatusEvent_MachineStatus{Ready: true},
 		}
 
 		return nil
@@ -465,7 +466,7 @@ func init() {
 	setOwner[*omni.ClusterStatus](omnictrl.NewClusterStatusController(false).ControllerName)
 	setOwner[*omni.ClusterMachine](omnictrl.NewMachineSetStatusController().ControllerName)
 	setOwner[*omni.ClusterMachineStatus](omnictrl.NewClusterMachineStatusController().ControllerName)
-	setOwner[*omni.ClusterSecrets](secrets.NewSecretsController(nil).ControllerName)
+	setOwner[*omni.ClusterSecrets](secrets.NewSecretsController(nil, false).ControllerName)
 	setOwner[*omni.ClusterMachineConfig](omnictrl.NewClusterMachineController().ControllerName)
 	setOwner[*omni.MachineConfigGenOptions](omnictrl.NewMachineConfigGenOptionsController(nil).ControllerName)
 	setOwner[*omni.MachineInstallDiskStatus](installdisk.NewStatusController().ControllerName)

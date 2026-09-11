@@ -726,7 +726,10 @@ message MachinePendingUpdatesSpec {
 
 // ClusterBootstrapStatusSpec keeps track of bootstrap calls for a cluster.
 message ClusterBootstrapStatusSpec {
+  // Bootstrapped is set once etcd is confirmed to be running on the bootstrapped node.
   bool bootstrapped = 1;
+  // LastBootstrapAttempt is the time the bootstrap request was last sent to the cluster.
+  google.protobuf.Timestamp last_bootstrap_attempt = 2;
 }
 
 // ClusterSecretsSpec describes cluster secrets.
@@ -1232,6 +1235,12 @@ message FeaturesConfigSpec {
 
   // SecondaryImageFactoryPxeBaseUrl is the base URL of the secondary image factory PXE server.
   string secondary_image_factory_pxe_base_url = 14;
+
+  // ImageFactoryRequiresAuth defines whether the primary image factory requires auth.
+  bool image_factory_requires_auth = 15;
+
+  // SecondaryImageFactoryRequiresAuth defines whether the secondary image factory requires auth.
+  bool secondary_image_factory_requires_auth = 16;
 }
 
 message UserPilotSettings {
@@ -1316,6 +1325,9 @@ message MachineConfigGenOptionsSpec {
 
   // InstallImage contains the information needed to build the install image URL of a machine to be used by the Talos installer.
   InstallImage install_image = 2;
+
+  // TalosVersion is the Talos version the machine runs.
+  string talos_version = 3;
 }
 
 // EtcdAuditResult is updated when the etcd audit removes a member.
@@ -1884,9 +1896,27 @@ message MachineConfigExtractionStatusSpec {
   string error = 2;
 }
 
+// ImageFactoryAuthSpec holds what Omni and its machines authenticate to one image factory with.
+//
+// The resource ID is the factory's base URL, stripped of any trailing slash. A factory takes either
+// basic auth or an API token, never both, so exactly one of username/password and api_token is set.
 message ImageFactoryAuthSpec {
+  // Username is the basic auth username Omni authenticates to the factory with.
   string username = 1;
+  // Password is the basic auth password Omni authenticates to the factory with.
   string password = 2;
+
+  // Field 3 held an OAuth2 access token that Omni no longer obtains. It stays reserved so that a
+  // later change cannot reuse the number and misread what the builds that wrote it left behind.
+  reserved 3;
+  reserved "token";
+
+  // ApiToken is the API token Omni authenticates to the factory with, passed to Omni through its configuration.
+  string api_token = 4;
+  // MachineToken is the API token the machines pull installer images with. Omni creates it on the
+  // factory with its own token and puts it into the machine configs. It is only set for a factory
+  // Omni authenticates to with an API token.
+  string machine_token = 5;
 }
 
 // MachineInstallDiskConfigSpec describes the user's install disk selection for a machine.

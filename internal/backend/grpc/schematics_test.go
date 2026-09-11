@@ -13,6 +13,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +27,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/siderolabs/omni/client/api/omni/management"
 	"github.com/siderolabs/omni/client/pkg/meta"
@@ -32,13 +35,114 @@ import (
 	"github.com/siderolabs/omni/client/pkg/omni/resources/siderolink"
 )
 
+// The credentials the installation media tests configure on both sides: the ImageFactoryAuth resource Omni reads
+// for the fallback, and the factory client Omni requests a download token with.
+const (
+	testFactoryUsername = "user"
+	testFactoryPassword = "hunter2"
+
+	// testFactoryAuthorization is the two of them as the factory sees them on the wire.
+	testFactoryAuthorization = "Basic dXNlcjpodW50ZXIy"
+)
+
 type imageFactoryMock struct {
 	listener   net.Listener
 	schematics map[string]schematic.Schematic
-	eg         errgroup.Group
-	address    string
+
+	// downloadToken decides what POST /tokens answers, returning a status and either the token
+	// or an error body. Nil answers 404, which is what an unregistered route returns and so stands in for
+	// every factory that does not issue tokens.
+	downloadToken func(ttl string) (int, string)
+
+	eg      errgroup.Group
+	address string
+
+	// tokenTTLs records the ttl of every request, so a test can check what Omni asked for.
+	tokenTTLs []string
+
+	// tokenAuth records the Authorization header of every request, so a test can check that Omni
+	// authenticates the token request rather than relying on the route being open.
+	tokenAuth []string
 
 	schematicMu sync.Mutex
+	tokenMu     sync.Mutex
+}
+
+// setDownloadToken installs what POST /tokens answers and forgets the requests so far, so each
+// case reads only its own.
+func (m *imageFactoryMock) setDownloadToken(handler func(ttl string) (int, string)) {
+	m.tokenMu.Lock()
+	defer m.tokenMu.Unlock()
+
+	m.downloadToken = handler
+	m.tokenTTLs = nil
+	m.tokenAuth = nil
+}
+
+// downloadTokenTTLs returns the lifetimes asked for since the last setDownloadToken, in order.
+func (m *imageFactoryMock) downloadTokenTTLs() []string {
+	m.tokenMu.Lock()
+	defer m.tokenMu.Unlock()
+
+	return slices.Clone(m.tokenTTLs)
+}
+
+// downloadTokenAuth returns the Authorization header of every token request since the last
+// setDownloadToken, in order.
+func (m *imageFactoryMock) downloadTokenAuth() []string {
+	m.tokenMu.Lock()
+	defer m.tokenMu.Unlock()
+
+	return slices.Clone(m.tokenAuth)
+}
+
+// handleTokens stands in for POST /tokens, which the client posts an ephemeral image:read token request
+// to when asked for a download token.
+func (m *imageFactoryMock) handleTokens(rw http.ResponseWriter, r *http.Request, _ httprouter.Params) {
+	var request struct {
+		TTL    string   `json:"ttl"`
+		Scopes []string `json:"scopes"`
+		Stored bool     `json:"stored"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+
+		return
+	}
+
+	if request.Stored || !slices.Equal(request.Scopes, []string{"image:read"}) {
+		http.Error(rw, fmt.Sprintf("a download token is an unstored image:read token, got %+v", request), http.StatusBadRequest)
+
+		return
+	}
+
+	m.tokenMu.Lock()
+	m.tokenTTLs = append(m.tokenTTLs, request.TTL)
+	m.tokenAuth = append(m.tokenAuth, r.Header.Get("Authorization"))
+	handler := m.downloadToken
+	m.tokenMu.Unlock()
+
+	if handler == nil {
+		rw.WriteHeader(http.StatusNotFound)
+
+		return
+	}
+
+	code, body := handler(request.TTL)
+
+	if code != http.StatusOK {
+		rw.WriteHeader(code)
+		rw.Write([]byte(body)) //nolint:errcheck
+
+		return
+	}
+
+	rw.Header().Add("Content-Type", "application/json")
+
+	// The shape the client decodes: it reads id and token and discards the rest, which is why Omni
+	// derives the expiry from the lifetime it sent rather than from expires_at.
+	rw.Write(fmt.Appendf(nil, `{"id":"0d1c","name":"","token":%q,"org_id":"user","stored":false}`, body)) //nolint:errcheck
 }
 
 func (m *imageFactoryMock) run(ctx context.Context) error {
@@ -59,6 +163,7 @@ func (m *imageFactoryMock) serve(ctx context.Context) {
 	router.POST("/schematics", m.handleSchematics)
 	router.GET("/schematics/:id", m.handleSchematicGet)
 	router.GET("/versions", m.handleVersions)
+	router.POST("/tokens", m.handleTokens)
 
 	server := http.Server{
 		Handler: router,
@@ -370,10 +475,10 @@ func (suite *GrpcSuite) TestSchematicCreate() {
 	}
 }
 
-// TestBootAssetURL pins the server-side boot asset build: Omni assembles the image factory filename
-// from the asset spec, picks the factory serving that Talos version, and places the credentials where
-// the caller can use them.
-func (suite *GrpcSuite) TestBootAssetURL() {
+// TestMediaURL pins the server-side installation media build against a factory that needs no
+// authentication: Omni assembles the image factory filename from the media spec and picks the factory
+// serving that Talos version. Authentication is covered by TestMediaToken.
+func (suite *GrpcSuite) TestMediaURL() {
 	ctx, cancel := context.WithTimeout(suite.ctx, time.Second*5)
 	defer cancel()
 
@@ -383,126 +488,112 @@ func (suite *GrpcSuite) TestBootAssetURL() {
 
 	suite.Require().NoError(suite.state.Create(ctx, features))
 
-	factoryAuth := omni.NewImageFactoryAuth("https://factory.example.org")
-	factoryAuth.TypedSpec().Value.Username = "user"
-	factoryAuth.TypedSpec().Value.Password = "hunter2"
-
-	suite.Require().NoError(suite.state.Create(ctx, factoryAuth))
-
 	client := management.NewManagementServiceClient(suite.conn)
 
 	const schematicID = "376567988ad370138ad8b2698212367b8edcb69b5fd68c80be1f2ec7d603b4ba"
 
 	for _, tt := range []struct {
-		name         string
-		request      *management.BootAssetURLRequest
-		expectedURL  string
-		expectHeader bool
+		name        string
+		request     *management.InstallationMediaURLRequest
+		expectedURL string
 	}{
 		{
-			name: "disk image with credentials in the headers",
-			request: &management.BootAssetURLRequest{
-				BootAssetKind: management.BootAssetURLRequest_BOOT_ASSET_KIND_DISK,
-				Platform:      "nocloud",
-				Architecture:  "amd64",
-				Format:        "raw.xz",
+			name: "disk image",
+			request: &management.InstallationMediaURLRequest{
+				InstallationMediaKind: management.InstallationMediaURLRequest_INSTALLATION_MEDIA_KIND_DISK,
+				Platform:              "nocloud",
+				Architecture:          "amd64",
+				Format:                "raw.xz",
 			},
-			expectedURL:  "https://factory.example.org/image/" + schematicID + "/v1.13.0/nocloud-amd64.raw.xz",
-			expectHeader: true,
+			expectedURL: "https://factory.example.org/image/" + schematicID + "/v1.13.0/nocloud-amd64.raw.xz",
 		},
 		{
-			name: "standalone disk image carries them in the URL",
-			request: &management.BootAssetURLRequest{
-				BootAssetKind: management.BootAssetURLRequest_BOOT_ASSET_KIND_DISK,
-				Platform:      "nocloud",
-				Architecture:  "amd64",
-				Format:        "qcow2",
-				StandaloneUrl: true,
+			name: "standalone disk image",
+			request: &management.InstallationMediaURLRequest{
+				InstallationMediaKind: management.InstallationMediaURLRequest_INSTALLATION_MEDIA_KIND_DISK,
+				Platform:              "nocloud",
+				Architecture:          "amd64",
+				Format:                "qcow2",
+				StandaloneUrl:         true,
 			},
-			expectedURL: "https://user:hunter2@factory.example.org/image/" + schematicID + "/v1.13.0/nocloud-amd64.qcow2",
+			expectedURL: "https://factory.example.org/image/" + schematicID + "/v1.13.0/nocloud-amd64.qcow2",
 		},
 		{
 			name: "secure boot ISO",
-			request: &management.BootAssetURLRequest{
-				BootAssetKind: management.BootAssetURLRequest_BOOT_ASSET_KIND_ISO,
-				Platform:      "metal",
-				Architecture:  "amd64",
-				SecureBoot:    true,
+			request: &management.InstallationMediaURLRequest{
+				InstallationMediaKind: management.InstallationMediaURLRequest_INSTALLATION_MEDIA_KIND_ISO,
+				Platform:              "metal",
+				Architecture:          "amd64",
+				SecureBoot:            true,
 			},
-			expectedURL:  "https://factory.example.org/image/" + schematicID + "/v1.13.0/metal-amd64-secureboot.iso",
-			expectHeader: true,
+			expectedURL: "https://factory.example.org/image/" + schematicID + "/v1.13.0/metal-amd64-secureboot.iso",
 		},
 		{
-			// PXE firmware cannot send headers, so the URL carries the credentials even unasked.
-			name: "PXE is always standalone",
-			request: &management.BootAssetURLRequest{
-				BootAssetKind: management.BootAssetURLRequest_BOOT_ASSET_KIND_PXE,
-				Platform:      "metal",
-				Architecture:  "amd64",
+			name: "PXE",
+			request: &management.InstallationMediaURLRequest{
+				InstallationMediaKind: management.InstallationMediaURLRequest_INSTALLATION_MEDIA_KIND_PXE,
+				Platform:              "metal",
+				Architecture:          "amd64",
 			},
-			expectedURL: "https://user:hunter2@pxe.factory.example.org/pxe/" + schematicID + "/v1.13.0/metal-amd64",
+			expectedURL: "https://pxe.factory.example.org/pxe/" + schematicID + "/v1.13.0/metal-amd64",
 		},
 	} {
 		suite.Run(tt.name, func() {
 			tt.request.TalosVersion = "1.13.0"
 			tt.request.SchematicId = schematicID
 
-			resp, err := client.GetBootAssetURL(ctx, tt.request)
+			resp, err := client.GetInstallationMediaURL(ctx, tt.request)
 			suite.Require().NoError(err)
 
 			suite.Require().Equal(tt.expectedURL, resp.Url)
 			suite.Require().Equal("factory.example.org", strings.TrimPrefix(resp.ImageFactoryHost, "pxe."))
-
-			if tt.expectHeader {
-				suite.Require().Equal(map[string]string{"Authorization": "Basic dXNlcjpodW50ZXIy"}, resp.Headers)
-			} else {
-				suite.Require().Empty(resp.Headers)
-			}
+			suite.Require().Empty(resp.Headers)
+			suite.Require().Nil(resp.ExpiresAt)
 		})
 	}
 
 	for _, tt := range []struct {
-		request *management.BootAssetURLRequest
+		request *management.InstallationMediaURLRequest
 		name    string
 	}{
 		{
 			name:    "kind unset",
-			request: &management.BootAssetURLRequest{Platform: "metal", Architecture: "amd64"},
+			request: &management.InstallationMediaURLRequest{Platform: "metal", Architecture: "amd64"},
 		},
 		{
 			// These fields become URL path segments, so traversal has to be refused outright.
 			name: "platform traversal",
-			request: &management.BootAssetURLRequest{
-				BootAssetKind: management.BootAssetURLRequest_BOOT_ASSET_KIND_ISO,
-				Platform:      "../../secret",
-				Architecture:  "amd64",
+			request: &management.InstallationMediaURLRequest{
+				InstallationMediaKind: management.InstallationMediaURLRequest_INSTALLATION_MEDIA_KIND_ISO,
+				Platform:              "../../secret",
+				Architecture:          "amd64",
 			},
 		},
 		{
 			name: "disk without a format",
-			request: &management.BootAssetURLRequest{
-				BootAssetKind: management.BootAssetURLRequest_BOOT_ASSET_KIND_DISK,
-				Platform:      "nocloud",
-				Architecture:  "amd64",
+			request: &management.InstallationMediaURLRequest{
+				InstallationMediaKind: management.InstallationMediaURLRequest_INSTALLATION_MEDIA_KIND_DISK,
+				Platform:              "nocloud",
+				Architecture:          "amd64",
 			},
 		},
 		{
 			// The schematic ID and the Talos version become path segments too.
 			name: "schematic ID traversal",
-			request: &management.BootAssetURLRequest{
-				BootAssetKind: management.BootAssetURLRequest_BOOT_ASSET_KIND_ISO,
-				Platform:      "metal",
-				Architecture:  "amd64",
-				SchematicId:   "../../..",
+			request: &management.InstallationMediaURLRequest{
+				InstallationMediaKind: management.InstallationMediaURLRequest_INSTALLATION_MEDIA_KIND_ISO,
+				Platform:              "metal",
+				Architecture:          "amd64",
+				SchematicId:           "../../..",
 			},
 		},
 		{
 			name: "Talos version traversal",
-			request: &management.BootAssetURLRequest{
-				BootAssetKind: management.BootAssetURLRequest_BOOT_ASSET_KIND_ISO,
-				Platform:      "metal",
-				Architecture:  "amd64",
-				TalosVersion:  "1.13.0/../..",
+			request: &management.InstallationMediaURLRequest{
+				InstallationMediaKind: management.InstallationMediaURLRequest_INSTALLATION_MEDIA_KIND_ISO,
+				Platform:              "metal",
+				Architecture:          "amd64",
+				TalosVersion:          "1.13.0/../..",
 			},
 		},
 	} {
@@ -515,8 +606,202 @@ func (suite *GrpcSuite) TestBootAssetURL() {
 				tt.request.SchematicId = schematicID
 			}
 
-			_, err := client.GetBootAssetURL(ctx, tt.request)
+			_, err := client.GetInstallationMediaURL(ctx, tt.request)
 			suite.Require().Equal(codes.InvalidArgument, status.Code(err))
 		})
 	}
+}
+
+// TestMediaToken covers what a caller gets for an authenticated factory: a URL that expires and only
+// downloads, instead of the long-lived credential that works on every factory route, and an error
+// when the factory does not issue one.
+//
+// FeaturesConfig points at the mock, so ForURL finds the client and the token is requested from it.
+func (suite *GrpcSuite) TestMediaToken() {
+	ctx, cancel := context.WithTimeout(suite.ctx, time.Second*30)
+	defer cancel()
+
+	const (
+		token       = "eyJhbGciOiJFUzI1NiJ9.fake.token"
+		schematicID = "376567988ad370138ad8b2698212367b8edcb69b5fd68c80be1f2ec7d603b4ba"
+	)
+
+	const pxeBaseURL = "https://pxe.factory.example.org"
+
+	features := omni.NewFeaturesConfig(omni.FeaturesConfigID)
+	features.TypedSpec().Value.ImageFactoryBaseUrl = suite.imageFactory.address
+	features.TypedSpec().Value.ImageFactoryPxeBaseUrl = pxeBaseURL
+
+	suite.Require().NoError(suite.state.Create(ctx, features))
+
+	factoryAuth := omni.NewImageFactoryAuth(suite.imageFactory.address)
+	factoryAuth.TypedSpec().Value.Username = testFactoryUsername
+	factoryAuth.TypedSpec().Value.Password = testFactoryPassword
+
+	suite.Require().NoError(suite.state.Create(ctx, factoryAuth))
+
+	client := management.NewManagementServiceClient(suite.conn)
+
+	newRequest := func() *management.InstallationMediaURLRequest {
+		return &management.InstallationMediaURLRequest{
+			TalosVersion:          "1.13.0",
+			SchematicId:           schematicID,
+			InstallationMediaKind: management.InstallationMediaURLRequest_INSTALLATION_MEDIA_KIND_DISK,
+			Platform:              "nocloud",
+			Architecture:          "amd64",
+			Format:                "raw.xz",
+		}
+	}
+
+	assetPath := "/image/" + schematicID + "/v1.13.0/nocloud-amd64.raw.xz"
+
+	issuesToken := func(string) (int, string) { return http.StatusOK, token }
+
+	suite.Run("no requested lifetime takes Omni's default", func() {
+		suite.imageFactory.setDownloadToken(issuesToken)
+
+		before := time.Now()
+
+		resp, err := client.GetInstallationMediaURL(ctx, newRequest())
+		suite.Require().NoError(err)
+
+		suite.Require().Equal(suite.imageFactory.address+assetPath+"?token="+url.QueryEscape(token), resp.Url)
+		suite.Require().Empty(resp.Headers, "a token in the URL leaves nothing for the headers to carry")
+
+		// Sent explicitly rather than left to the factory, since the granted lifetime is the one thing the
+		// factory does not report back and the expiry has to come from somewhere.
+		suite.Require().Equal([]string{"5m0s"}, suite.imageFactory.downloadTokenTTLs())
+
+		// A token is scoped to the identity that asked for it, so an unauthenticated request would either be
+		// refused or scoped to nobody. Omni has to present its factory credentials to get one.
+		suite.Require().Equal([]string{testFactoryAuthorization}, suite.imageFactory.downloadTokenAuth())
+
+		suite.Require().NotNil(resp.ExpiresAt)
+		suite.Require().WithinRange(resp.ExpiresAt.AsTime(), before.Add(5*time.Minute), time.Now().Add(5*time.Minute))
+	})
+
+	suite.Run("a requested lifetime reaches the factory and moves the expiry", func() {
+		suite.imageFactory.setDownloadToken(issuesToken)
+
+		request := newRequest()
+		request.DownloadTokenTtl = durationpb.New(time.Hour)
+
+		before := time.Now()
+
+		resp, err := client.GetInstallationMediaURL(ctx, request)
+		suite.Require().NoError(err)
+
+		suite.Require().Equal([]string{"1h0m0s"}, suite.imageFactory.downloadTokenTTLs())
+		suite.Require().NotNil(resp.ExpiresAt)
+		suite.Require().WithinRange(resp.ExpiresAt.AsTime(), before.Add(time.Hour), time.Now().Add(time.Hour))
+	})
+
+	suite.Run("a standalone URL carries the token too", func() {
+		suite.imageFactory.setDownloadToken(issuesToken)
+
+		request := newRequest()
+		request.StandaloneUrl = true
+
+		resp, err := client.GetInstallationMediaURL(ctx, request)
+		suite.Require().NoError(err)
+
+		suite.Require().Equal(suite.imageFactory.address+assetPath+"?token="+url.QueryEscape(token), resp.Url)
+		suite.Require().NotContains(resp.Url, "hunter2", "the credential must not travel alongside the token")
+	})
+
+	suite.Run("a PXE script carries the token too", func() {
+		// The factory forwards it into the kernel and initramfs URLs of the script it serves, so the token
+		// authenticates the whole boot and the credentials never leave Omni.
+		suite.imageFactory.setDownloadToken(issuesToken)
+
+		request := newRequest()
+		request.InstallationMediaKind = management.InstallationMediaURLRequest_INSTALLATION_MEDIA_KIND_PXE
+		request.Platform = "metal"
+		request.Format = ""
+
+		resp, err := client.GetInstallationMediaURL(ctx, request)
+		suite.Require().NoError(err)
+
+		suite.Require().Equal(pxeBaseURL+"/pxe/"+schematicID+"/v1.13.0/metal-amd64?token="+url.QueryEscape(token), resp.Url)
+		suite.Require().Empty(resp.Headers, "PXE firmware cannot send a header")
+		suite.Require().NotContains(resp.Url, testFactoryPassword, "the credential must not travel alongside the token")
+
+		// A PXE URL is written into a boot configuration before anything boots from it, so its default
+		// lifetime is longer than the one an image download gets.
+		suite.Require().Equal([]string{"2h0m0s"}, suite.imageFactory.downloadTokenTTLs())
+		suite.Require().NotNil(resp.ExpiresAt)
+	})
+
+	suite.Run("a PXE script is refused when the factory issues no token", func() {
+		// An authenticated factory that answers 404 here predates download tokens and has to be
+		// upgraded. The credentials must not go into the boot script instead.
+		suite.imageFactory.setDownloadToken(nil)
+
+		request := newRequest()
+		request.InstallationMediaKind = management.InstallationMediaURLRequest_INSTALLATION_MEDIA_KIND_PXE
+		request.Platform = "metal"
+		request.Format = ""
+
+		_, err := client.GetInstallationMediaURL(ctx, request)
+		suite.Require().Error(err)
+		suite.Require().Contains(status.Convert(err).Message(), "does not issue download tokens")
+		suite.Require().NotContains(status.Convert(err).Message(), testFactoryPassword)
+	})
+
+	suite.Run("a refused lifetime is InvalidArgument", func() {
+		// The factory answers 400 for anything outside its configured bounds. The caller chose the lifetime,
+		// so it learns its request was refused rather than quietly receiving a long-lived credential.
+		suite.imageFactory.setDownloadToken(func(string) (int, string) {
+			return http.StatusBadRequest, "ttl must be between 30s and 8h"
+		})
+
+		request := newRequest()
+		request.DownloadTokenTtl = durationpb.New(100 * time.Hour)
+
+		_, err := client.GetInstallationMediaURL(ctx, request)
+		suite.Require().Equal(codes.InvalidArgument, status.Code(err))
+
+		// The bounds are the whole point of passing the factory's own body on rather than summarizing it:
+		// they are what the caller needs to pick a lifetime that works.
+		suite.Require().Contains(status.Convert(err).Message(), "between 30s and 8h")
+		suite.Require().Contains(status.Convert(err).Message(), "100h0m0s")
+	})
+
+	suite.Run("a rejected token request is an error", func() {
+		// The credentials Omni requests the token with come from its startup configuration. If a factory
+		// refuses them, the download would be refused too, so the resolve fails rather than handing out
+		// a URL that does not work.
+		suite.imageFactory.setDownloadToken(func(string) (int, string) {
+			return http.StatusUnauthorized, "unauthorized"
+		})
+
+		_, err := client.GetInstallationMediaURL(ctx, newRequest())
+		suite.Require().Error(err)
+		suite.Require().Contains(status.Convert(err).Message(), "401")
+	})
+
+	suite.Run("a negative lifetime is InvalidArgument", func() {
+		suite.imageFactory.setDownloadToken(issuesToken)
+
+		request := newRequest()
+		request.DownloadTokenTtl = durationpb.New(-time.Hour)
+
+		_, err := client.GetInstallationMediaURL(ctx, request)
+		suite.Require().Equal(codes.InvalidArgument, status.Code(err))
+
+		// It never reaches the factory, since the client would drop a non-positive lifetime and the factory
+		// would grant its own default instead, leaving Omni reporting an expiry in the past.
+		suite.Require().Empty(suite.imageFactory.downloadTokenTTLs())
+	})
+
+	suite.Run("a factory that does not issue tokens is an error", func() {
+		// Nil answers 404, exactly as an unregistered route does. An authenticated factory that answers
+		// that predates download tokens and has to be upgraded. A community factory never gets here,
+		// since Omni holds no credentials for it and asks for no token.
+		suite.imageFactory.setDownloadToken(nil)
+
+		_, err := client.GetInstallationMediaURL(ctx, newRequest())
+		suite.Require().Error(err)
+		suite.Require().Contains(status.Convert(err).Message(), "does not issue download tokens")
+	})
 }

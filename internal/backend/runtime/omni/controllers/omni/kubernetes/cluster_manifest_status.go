@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -65,9 +66,7 @@ type ClusterManifestsStatusController struct {
 // NewClusterManifestsStatusController initializes ClusterKubernetesManifestsStatusController.
 func NewClusterManifestsStatusController(kubernetesRuntime KubernetesRuntime) *ClusterManifestsStatusController {
 	ctrl := &ClusterManifestsStatusController{
-		NamedController: generic.NamedController{
-			ControllerName: "ClusterKubernetesManifestsStatusController",
-		},
+		ControllerName:    "ClusterKubernetesManifestsStatusController",
 		kubernetesRuntime: kubernetesRuntime,
 	}
 
@@ -226,6 +225,7 @@ func (ctrl *ClusterManifestsStatusController) reconcileRunning(ctx context.Conte
 	}
 
 	manifestsGroups := map[string]string{}
+	groupManifestIDs := map[string]map[string]struct{}{}
 	groups := make(map[string]*specs.KubernetesManifestGroupSpec, manifestList.Len())
 
 	err = manifestList.ForEachErr(func(res *omni.KubernetesManifestGroup) error {
@@ -250,8 +250,21 @@ func (ctrl *ClusterManifestsStatusController) reconcileRunning(ctx context.Conte
 		}
 
 		if res.TypedSpec().Value.Mode == specs.KubernetesManifestGroupSpec_ONE_TIME {
+			newID := res.Metadata().ID()
+
 			// skip adding manifests to the oneTimeManifests list as it's one time and was applied
-			if clusterKubernetesManifestsStatus.TypedSpec().Value.IsGroupApplied(res.Metadata().ID()) {
+			if clusterKubernetesManifestsStatus.TypedSpec().Value.IsGroupApplied(newID) {
+				return nil
+			}
+
+			// also treat it as already applied if it was fully applied under its pre-ID-scheme-change
+			// (weighted) id, the underlying resource was already destroyed by the same sync that
+			// recreated it under newID, so this is our only chance to see the old record.
+			if legacy := matchLegacyAppliedGroups(clusterKubernetesManifestsStatus.TypedSpec().Value.Groups, newID); len(legacy) > 0 {
+				if len(legacy) > 1 {
+					logger.Warn("multiple legacy one-time manifest group ids match", zap.String("new_id", newID), zap.Strings("legacy_ids", legacy))
+				}
+
 				return nil
 			}
 
@@ -264,10 +277,19 @@ func (ctrl *ClusterManifestsStatusController) reconcileRunning(ctx context.Conte
 
 		manifestsByInventory[inventory] = append(manifestsByInventory[inventory], manifests...)
 
+		groupID := res.Metadata().ID()
+		ids := make(map[string]struct{}, len(manifests))
+
 		for _, m := range manifests {
 			id := utils.FmtUnstructured(m)
-			manifestsGroups[id] = res.Metadata().ID()
+			manifestsGroups[id] = groupID
+			ids[id] = struct{}{}
 		}
+
+		// a fully-applied ONE_TIME group returns above before reaching this point, and a partially-applied
+		// one only records its still-pending identities here — both are fine, since the staleness check below
+		// unconditionally skips ONE_TIME groups regardless of this map's contents.
+		groupManifestIDs[groupID] = ids
 
 		return nil
 	})
@@ -278,7 +300,7 @@ func (ctrl *ClusterManifestsStatusController) reconcileRunning(ctx context.Conte
 	id := cluster.Metadata().ID()
 
 	// update the status before applying manifests to set pending status for new manifests
-	clusterKubernetesManifestsStatus, err = ctrl.updateStatus(ctx, r, client, id, groups, manifestsGroups, manifestsByInventory, nil)
+	clusterKubernetesManifestsStatus, err = ctrl.updateStatus(ctx, r, client, id, groups, manifestsGroups, groupManifestIDs, manifestsByInventory, nil)
 	if err != nil {
 		return err
 	}
@@ -307,7 +329,7 @@ func (ctrl *ClusterManifestsStatusController) reconcileRunning(ctx context.Conte
 	}
 
 	// update the status once again after the run is finished
-	clusterKubernetesManifestsStatus, err = ctrl.updateStatus(ctx, r, client, id, groups, manifestsGroups, manifestsByInventory, &lastError)
+	clusterKubernetesManifestsStatus, err = ctrl.updateStatus(ctx, r, client, id, groups, manifestsGroups, groupManifestIDs, manifestsByInventory, &lastError)
 	if err != nil {
 		return err
 	}
@@ -327,6 +349,7 @@ func (ctrl *ClusterManifestsStatusController) updateStatus(
 	clusterName string,
 	groups map[string]*specs.KubernetesManifestGroupSpec,
 	manifestsGroups map[string]string,
+	groupManifestIDs map[string]map[string]struct{},
 	manifestsByInventory map[string][]*unstructured.Unstructured,
 	lastError *string,
 ) (*omni.ClusterKubernetesManifestsStatus, error) {
@@ -412,14 +435,25 @@ func (ctrl *ClusterManifestsStatusController) updateStatus(
 				}
 			}
 
-			// set deleting status for manifests that are not in manifestsGroups and exist in the status (e.g. manifests that were deleted)
+			// set deleting status for manifests that are no longer owned by their recorded group and exist in the status
+			// (e.g. manifests that were deleted, or whose owning group was torn down and recreated under a new ID)
 			for groupName, group := range r.TypedSpec().Value.Groups {
 				for id, manifest := range group.Manifests {
-					if _, ok := manifestsGroups[id]; ok {
+					if isIdentityOwnedByGroup(groupManifestIDs, groupName, id) {
 						continue
 					}
 
 					if group.Mode == specs.KubernetesManifestGroupSpec_ONE_TIME {
+						continue
+					}
+
+					if currentOwner, ok := manifestsGroups[id]; ok && currentOwner != groupName {
+						// this identity moved to a different, currently-live group (e.g. this group was torn down
+						// and recreated under a new ID) rather than actually being removed from the cluster — the
+						// underlying object isn't going away, so purge this stale entry immediately instead of
+						// waiting for a live-resource check that will never see it disappear.
+						r.TypedSpec().Value.DeleteManifestStatus(groupName, id)
+
 						continue
 					}
 
@@ -445,6 +479,27 @@ func (ctrl *ClusterManifestsStatusController) updateStatus(
 
 					r.TypedSpec().Value.DeleteManifestStatus(groupName, id)
 				}
+			}
+
+			// migrate any legacy, pre-ID-scheme-change ONE_TIME group statuses onto their new,
+			// unweighted ids before UpdateGroups runs below, UpdateGroups unconditionally drops any
+			// ONE_TIME group whose underlying resource is gone, which includes the just-vacated
+			// legacy id on this very pass, so this must happen first or the source is lost.
+			for newID, kmg := range groups {
+				if kmg.Mode != specs.KubernetesManifestGroupSpec_ONE_TIME {
+					continue
+				}
+
+				if _, alreadyLive := r.TypedSpec().Value.Groups[newID]; alreadyLive {
+					continue
+				}
+
+				legacy := matchLegacyAppliedGroups(r.TypedSpec().Value.Groups, newID)
+				if len(legacy) == 0 {
+					continue
+				}
+
+				r.TypedSpec().Value.MigrateAppliedGroup(legacy[0], newID)
 			}
 
 			if lastError != nil {
@@ -586,6 +641,75 @@ func manifestGroupForObject(
 	}
 
 	return id, "", false
+}
+
+// isIdentityOwnedByGroup reports whether the given manifest identity is currently declared by the given group,
+// as opposed to merely being declared by some other, unrelated group.
+func isIdentityOwnedByGroup(groupManifestIDs map[string]map[string]struct{}, groupID, id string) bool {
+	ids, ok := groupManifestIDs[groupID]
+	if !ok {
+		return false
+	}
+
+	_, ok = ids[id]
+
+	return ok
+}
+
+// isLegacyGroupID reports whether oldID is exactly the pre-ID-scheme-change (weighted) form of newID,
+// i.e. oldID == fmt.Sprintf("%d-", weight) + newID for some non-negative integer weight.
+func isLegacyGroupID(oldID, newID string) bool {
+	if !strings.HasSuffix(oldID, newID) {
+		return false
+	}
+
+	prefix := oldID[:len(oldID)-len(newID)]
+
+	if len(prefix) < 2 || prefix[len(prefix)-1] != '-' {
+		return false
+	}
+
+	digits := prefix[:len(prefix)-1]
+	if digits == "" {
+		return false
+	}
+
+	for _, c := range digits {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+
+	return true
+}
+
+// matchLegacyAppliedGroups returns the ids, sorted for determinism, of every entry in groups that is
+// (a) structurally the pre-ID-scheme-change form of newID per isLegacyGroupID, (b) recorded as a
+// ONE_TIME group, and (c) fully APPLIED — i.e. is a safe "already fully applied" migration source for
+// newID. In the expected case at most one id is returned; more than one is an anomaly the caller
+// should log, not something this function resolves.
+func matchLegacyAppliedGroups(groups map[string]*specs.ClusterKubernetesManifestsStatusSpec_GroupStatus, newID string) []string {
+	var matches []string
+
+	for id, group := range groups {
+		if group.Mode != specs.KubernetesManifestGroupSpec_ONE_TIME {
+			continue
+		}
+
+		if group.Phase != specs.ClusterKubernetesManifestsStatusSpec_GroupStatus_APPLIED {
+			continue
+		}
+
+		if !isLegacyGroupID(id, newID) {
+			continue
+		}
+
+		matches = append(matches, id)
+	}
+
+	sort.Strings(matches)
+
+	return matches
 }
 
 func webhookError(err error) bool {

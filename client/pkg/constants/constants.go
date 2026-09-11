@@ -13,7 +13,7 @@ const SecureBoot = "secureboot"
 
 // DefaultTalosVersion is pre-selected in the UI, default image and used in the integration tests.
 // tsgen:DefaultTalosVersion
-const DefaultTalosVersion = "1.13.8"
+const DefaultTalosVersion = "1.13.10"
 
 // MinTalosVersion allowed to be used when creating the cluster.
 // tsgen:MinTalosVersion
@@ -21,7 +21,7 @@ const MinTalosVersion = "1.9.0"
 
 // LatestSupportedTalosVersion is the highest Talos release Omni officially supports as an upgrade target.
 // tsgen:LatestSupportedTalosVersion
-const LatestSupportedTalosVersion = "1.13"
+const LatestSupportedTalosVersion = "1.14"
 
 // TalosEnterpriseVersionName is the version name reported by Talos Enterprise builds.
 const TalosEnterpriseVersionName = "Talos Enterprise"
@@ -54,6 +54,9 @@ const (
 	//
 	// If not, the user will only have the groups specified in the ACLs (AccessPolicies) in the token claims (will be empty if there is no matching ACL).
 	DefaultAccessGroup = "system:masters"
+
+	// KeyCodeRedirectURL is the OIDC redirect URL of the keycode authentication method, where the user copies the code from the browser.
+	KeyCodeRedirectURL = "urn:ietf:wg:oauth:2.0:oob"
 )
 
 // GRPCMaxMessageSize is the maximum message size for gRPC server.

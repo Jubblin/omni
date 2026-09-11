@@ -1058,6 +1058,7 @@ func (m *ClusterBootstrapStatusSpec) CloneVT() *ClusterBootstrapStatusSpec {
 	}
 	r := new(ClusterBootstrapStatusSpec)
 	r.Bootstrapped = m.Bootstrapped
+	r.LastBootstrapAttempt = (*timestamppb.Timestamp)((*timestamppb1.Timestamp)(m.LastBootstrapAttempt).CloneVT())
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -1900,6 +1901,8 @@ func (m *FeaturesConfigSpec) CloneVT() *FeaturesConfigSpec {
 	r.PosthogSettings = m.PosthogSettings.CloneVT()
 	r.SecondaryImageFactoryBaseUrl = m.SecondaryImageFactoryBaseUrl
 	r.SecondaryImageFactoryPxeBaseUrl = m.SecondaryImageFactoryPxeBaseUrl
+	r.ImageFactoryRequiresAuth = m.ImageFactoryRequiresAuth
+	r.SecondaryImageFactoryRequiresAuth = m.SecondaryImageFactoryRequiresAuth
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -2083,6 +2086,7 @@ func (m *MachineConfigGenOptionsSpec) CloneVT() *MachineConfigGenOptionsSpec {
 	}
 	r := new(MachineConfigGenOptionsSpec)
 	r.InstallImage = m.InstallImage.CloneVT()
+	r.TalosVersion = m.TalosVersion
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -3372,6 +3376,8 @@ func (m *ImageFactoryAuthSpec) CloneVT() *ImageFactoryAuthSpec {
 	r := new(ImageFactoryAuthSpec)
 	r.Username = m.Username
 	r.Password = m.Password
+	r.ApiToken = m.ApiToken
+	r.MachineToken = m.MachineToken
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -4915,6 +4921,9 @@ func (this *ClusterBootstrapStatusSpec) EqualVT(that *ClusterBootstrapStatusSpec
 	if this.Bootstrapped != that.Bootstrapped {
 		return false
 	}
+	if !(*timestamppb1.Timestamp)(this.LastBootstrapAttempt).EqualVT((*timestamppb1.Timestamp)(that.LastBootstrapAttempt)) {
+		return false
+	}
 	return string(this.unknownFields) == string(that.unknownFields)
 }
 
@@ -6114,6 +6123,12 @@ func (this *FeaturesConfigSpec) EqualVT(that *FeaturesConfigSpec) bool {
 	if this.SecondaryImageFactoryPxeBaseUrl != that.SecondaryImageFactoryPxeBaseUrl {
 		return false
 	}
+	if this.ImageFactoryRequiresAuth != that.ImageFactoryRequiresAuth {
+		return false
+	}
+	if this.SecondaryImageFactoryRequiresAuth != that.SecondaryImageFactoryRequiresAuth {
+		return false
+	}
 	return string(this.unknownFields) == string(that.unknownFields)
 }
 
@@ -6357,6 +6372,9 @@ func (this *MachineConfigGenOptionsSpec) EqualVT(that *MachineConfigGenOptionsSp
 		return false
 	}
 	if !this.InstallImage.EqualVT(that.InstallImage) {
+		return false
+	}
+	if this.TalosVersion != that.TalosVersion {
 		return false
 	}
 	return string(this.unknownFields) == string(that.unknownFields)
@@ -8111,6 +8129,12 @@ func (this *ImageFactoryAuthSpec) EqualVT(that *ImageFactoryAuthSpec) bool {
 		return false
 	}
 	if this.Password != that.Password {
+		return false
+	}
+	if this.ApiToken != that.ApiToken {
+		return false
+	}
+	if this.MachineToken != that.MachineToken {
 		return false
 	}
 	return string(this.unknownFields) == string(that.unknownFields)
@@ -11289,6 +11313,16 @@ func (m *ClusterBootstrapStatusSpec) MarshalToSizedBufferVT(dAtA []byte) (int, e
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.LastBootstrapAttempt != nil {
+		size, err := (*timestamppb1.Timestamp)(m.LastBootstrapAttempt).MarshalToSizedBufferVT(dAtA[:i])
+		if err != nil {
+			return 0, err
+		}
+		i -= size
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(size))
+		i--
+		dAtA[i] = 0x12
+	}
 	if m.Bootstrapped {
 		i--
 		if m.Bootstrapped {
@@ -13482,6 +13516,28 @@ func (m *FeaturesConfigSpec) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.SecondaryImageFactoryRequiresAuth {
+		i--
+		if m.SecondaryImageFactoryRequiresAuth {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x80
+	}
+	if m.ImageFactoryRequiresAuth {
+		i--
+		if m.ImageFactoryRequiresAuth {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x78
+	}
 	if len(m.SecondaryImageFactoryPxeBaseUrl) > 0 {
 		i -= len(m.SecondaryImageFactoryPxeBaseUrl)
 		copy(dAtA[i:], m.SecondaryImageFactoryPxeBaseUrl)
@@ -14103,6 +14159,13 @@ func (m *MachineConfigGenOptionsSpec) MarshalToSizedBufferVT(dAtA []byte) (int, 
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if len(m.TalosVersion) > 0 {
+		i -= len(m.TalosVersion)
+		copy(dAtA[i:], m.TalosVersion)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.TalosVersion)))
+		i--
+		dAtA[i] = 0x1a
 	}
 	if m.InstallImage != nil {
 		size, err := m.InstallImage.MarshalToSizedBufferVT(dAtA[:i])
@@ -17437,6 +17500,20 @@ func (m *ImageFactoryAuthSpec) MarshalToSizedBufferVT(dAtA []byte) (int, error) 
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if len(m.MachineToken) > 0 {
+		i -= len(m.MachineToken)
+		copy(dAtA[i:], m.MachineToken)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.MachineToken)))
+		i--
+		dAtA[i] = 0x2a
+	}
+	if len(m.ApiToken) > 0 {
+		i -= len(m.ApiToken)
+		copy(dAtA[i:], m.ApiToken)
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(len(m.ApiToken)))
+		i--
+		dAtA[i] = 0x22
+	}
 	if len(m.Password) > 0 {
 		i -= len(m.Password)
 		copy(dAtA[i:], m.Password)
@@ -18857,6 +18934,10 @@ func (m *ClusterBootstrapStatusSpec) SizeVT() (n int) {
 	if m.Bootstrapped {
 		n += 2
 	}
+	if m.LastBootstrapAttempt != nil {
+		l = (*timestamppb1.Timestamp)(m.LastBootstrapAttempt).SizeVT()
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -19773,6 +19854,12 @@ func (m *FeaturesConfigSpec) SizeVT() (n int) {
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
+	if m.ImageFactoryRequiresAuth {
+		n += 2
+	}
+	if m.SecondaryImageFactoryRequiresAuth {
+		n += 3
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -19962,6 +20049,10 @@ func (m *MachineConfigGenOptionsSpec) SizeVT() (n int) {
 	_ = l
 	if m.InstallImage != nil {
 		l = m.InstallImage.SizeVT()
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	l = len(m.TalosVersion)
+	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	n += len(m.unknownFields)
@@ -21294,6 +21385,14 @@ func (m *ImageFactoryAuthSpec) SizeVT() (n int) {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
 	l = len(m.Password)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	l = len(m.ApiToken)
+	if l > 0 {
+		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
+	}
+	l = len(m.MachineToken)
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
@@ -29574,6 +29673,42 @@ func (m *ClusterBootstrapStatusSpec) UnmarshalVT(dAtA []byte) error {
 				}
 			}
 			m.Bootstrapped = bool(v != 0)
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field LastBootstrapAttempt", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.LastBootstrapAttempt == nil {
+				m.LastBootstrapAttempt = &timestamppb.Timestamp{}
+			}
+			if err := (*timestamppb1.Timestamp)(m.LastBootstrapAttempt).UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -35248,6 +35383,46 @@ func (m *FeaturesConfigSpec) UnmarshalVT(dAtA []byte) error {
 			}
 			m.SecondaryImageFactoryPxeBaseUrl = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
+		case 15:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ImageFactoryRequiresAuth", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.ImageFactoryRequiresAuth = bool(v != 0)
+		case 16:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SecondaryImageFactoryRequiresAuth", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.SecondaryImageFactoryRequiresAuth = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -36470,6 +36645,38 @@ func (m *MachineConfigGenOptionsSpec) UnmarshalVT(dAtA []byte) error {
 			if err := m.InstallImage.UnmarshalVT(dAtA[iNdEx:postIndex]); err != nil {
 				return err
 			}
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field TalosVersion", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.TalosVersion = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
@@ -45308,6 +45515,70 @@ func (m *ImageFactoryAuthSpec) UnmarshalVT(dAtA []byte) error {
 				return io.ErrUnexpectedEOF
 			}
 			m.Password = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ApiToken", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.ApiToken = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 5:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field MachineToken", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return protohelpers.ErrInvalidLength
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.MachineToken = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex

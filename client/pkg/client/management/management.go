@@ -23,6 +23,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/siderolabs/omni/client/api/omni/management"
+	"github.com/siderolabs/omni/client/pkg/kubeconfig"
 )
 
 // TalosconfigOption is a functional option for Talosconfig.
@@ -167,10 +168,10 @@ func (client *Client) CreateSchematicFromRaw(ctx context.Context, schematic []by
 	return client.conn.CreateSchematicFromRaw(ctx, req)
 }
 
-// GetBootAssetURL returns the URL of a boot asset, served by whichever image factory Omni uses for the
+// GetInstallationMediaURL returns the URL of an installation medium, served by whichever image factory Omni uses for the
 // given Talos version, with the authentication the fetch must carry.
-func (client *Client) GetBootAssetURL(ctx context.Context, request *management.BootAssetURLRequest) (*management.BootAssetURLResponse, error) {
-	return client.conn.GetBootAssetURL(ctx, request)
+func (client *Client) GetInstallationMediaURL(ctx context.Context, request *management.InstallationMediaURLRequest) (*management.InstallationMediaURLResponse, error) {
+	return client.conn.GetInstallationMediaURL(ctx, request)
 }
 
 // CreateServiceAccount creates a service account and returns the public key ID.
@@ -615,8 +616,17 @@ func (client *ClusterClient) Kubeconfig(ctx context.Context, opts ...KubeconfigO
 	}
 
 	kubeconfigResp, err := client.client.conn.Kubeconfig(ctx, &request)
+	if err != nil {
+		return nil, err
+	}
 
-	return kubeconfigResp.GetKubeconfig(), err
+	// make sure the kubeconfig has the shape Omni generates before handing it back to be used or written out,
+	// so that it has no arbitrary exec command, no extra clusters or users, and no credential or file references
+	if err = kubeconfig.Validate(kubeconfigResp.GetKubeconfig()); err != nil {
+		return nil, err
+	}
+
+	return kubeconfigResp.GetKubeconfig(), nil
 }
 
 // Talosconfig retrieves Talos client configuration for the cluster.

@@ -9,6 +9,8 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/cosi-project/runtime/pkg/state"
 	"github.com/cosi-project/runtime/pkg/state/impl/inmem"
@@ -44,11 +46,30 @@ func NewFactoryClientSet(clients ...imagefactory.FactoryClient) *imagefactory.Cl
 // ImageFactoryClientMock is a mock implementation of the ImageFactoryClient interface for testing purposes.
 type ImageFactoryClientMock struct {
 	schematics map[string]schematic.Schematic
-	Owner      string
-	mu         sync.Mutex
+
+	// TokenCreateFunc answers TokenCreate when set. Unset, TokenCreate answers 404, like a factory that
+	// issues no tokens.
+	TokenCreateFunc func(ctx context.Context, opts client.TokenCreateOptions) (id, token string, err error)
+
+	Owner string
+	mu    sync.Mutex
+
+	// EnsureCalls counts the EnsureSchematic calls.
+	EnsureCalls atomic.Int64
+}
+
+// TokenCreate delegates to TokenCreateFunc.
+func (i *ImageFactoryClientMock) TokenCreate(ctx context.Context, opts client.TokenCreateOptions) (id, token string, err error) {
+	if i.TokenCreateFunc == nil {
+		return "", "", &client.HTTPError{Code: http.StatusNotFound, Message: "not found"}
+	}
+
+	return i.TokenCreateFunc(ctx, opts)
 }
 
 func (i *ImageFactoryClientMock) EnsureSchematic(_ context.Context, inputSchematic schematic.Schematic) (string, *schematic.Schematic, error) {
+	i.EnsureCalls.Add(1)
+
 	if i.Owner != "" {
 		inputSchematic.Owner = i.Owner
 	}
@@ -121,6 +142,15 @@ func (i *ImageFactoryClientMock) SPDXBundle(_ context.Context, _, _, _ string) (
 
 func (i *ImageFactoryClientMock) VEXDocument(_ context.Context, _ string) ([]byte, error) {
 	return nil, nil
+}
+
+// DownloadToken answers 404, the same as a factory below 1.5.0 or one with authentication disabled.
+//
+// No controller resolves installation media, so nothing here depends on the answer: the method exists because
+// FactoryClient requires it. Token behavior is covered where it is actually reached, in
+// client/pkg/imagefactory and internal/backend/grpc.
+func (i *ImageFactoryClientMock) DownloadToken(_ context.Context, _ time.Duration) (string, error) {
+	return "", &client.HTTPError{Code: http.StatusNotFound, Message: "not found"}
 }
 
 // Get is a test helper for reading back what the controller uploaded.

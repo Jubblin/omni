@@ -288,20 +288,34 @@ type Factories struct {
 }
 
 type Factory struct {
+	// MachineTokenTTL is the lifetime of the tokens Omni creates for the machines to
+	// pull images from the Image Factory Enterprise service. When it is not set, the
+	// factory records the token, gives it the default lifetime and counts it against
+	// the token limit of the organization. When it is set, the token is short-lived
+	// and the factory does not record it. This is meant for test setups where Omni
+	// instances come and go.
+	MachineTokenTTL *time.Duration `json:"machineTokenTTL,omitempty,omitzero" yaml:"machineTokenTTL,omitempty"`
+
 	// Password is the password used to authenticate against the Image Factory
-	// Enterprise service.
+	// Enterprise service with basic auth.
 	Password *string `json:"password,omitempty,omitzero" yaml:"password,omitempty"`
 
 	// PxeURL is the base URL of the Image Factory PXE endpoint used to build custom
 	// PXE boot images.
 	PxeURL *string `json:"pxeURL,omitempty,omitzero" yaml:"pxeURL,omitempty"`
 
+	// TokenFile is the path of a file holding the API token used to authenticate
+	// against the Image Factory Enterprise service. It is an alternative to the
+	// username and password. The file is re-read when it changes, so the token can be
+	// rotated without a restart.
+	TokenFile *string `json:"tokenFile,omitempty,omitzero" yaml:"tokenFile,omitempty"`
+
 	// URL is the base URL of the Image Factory service used to build custom machine
 	// images.
 	Url *string `json:"url,omitempty,omitzero" yaml:"url,omitempty"`
 
 	// Username is the username used to authenticate against the Image Factory
-	// Enterprise service.
+	// Enterprise service with basic auth.
 	Username *string `json:"username,omitempty,omitzero" yaml:"username,omitempty"`
 }
 
@@ -713,14 +727,15 @@ type SQLite struct {
 	CachedPoolSize *int `json:"cachedPoolSize,omitempty,omitzero" yaml:"cachedPoolSize,omitempty"`
 
 	// ExperimentalBaseParams contains the base parameters to be used when opening the
-	// SQLite database connection. This can cause data corruption if set incorrectly,
-	// modify at your own risk. This flag is experimental and may be removed in future
-	// versions. It must not start with a question mark (?).
+	// SQLite database connection.
+	//
+	// Deprecated: unused, has no effect.
 	ExperimentalBaseParams *string `json:"experimentalBaseParams,omitempty,omitzero" yaml:"experimentalBaseParams,omitempty"`
 
-	// ExtraParams contains the extra parameters to be used when opening the SQLite
-	// database connection. This can cause data corruption if set incorrectly, modify
-	// at your own risk. It must not start with an ampersand (&).
+	// ExtraParams contains the extra SQLite URI parameters to be used when opening
+	// the SQLite database connection, e.g., vfs=unix-excl. This can cause data
+	// corruption if set incorrectly, modify at your own risk. It must not start with
+	// a question mark (?) or an ampersand (&).
 	ExtraParams *string `json:"extraParams,omitempty,omitzero" yaml:"extraParams,omitempty"`
 
 	// Metrics corresponds to the JSON schema field "metrics".

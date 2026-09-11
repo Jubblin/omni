@@ -212,6 +212,14 @@ func (m *mockImageFactoryClient) ExtensionsVersions(_ context.Context, _ string)
 	return nil, nil
 }
 
+func (m *mockImageFactoryClient) DownloadToken(_ context.Context, _ time.Duration) (string, error) {
+	return "", &client.HTTPError{Code: http.StatusNotFound, Message: "not found"}
+}
+
+func (m *mockImageFactoryClient) TokenCreate(_ context.Context, _ client.TokenCreateOptions) (string, string, error) {
+	return "", "", &client.HTTPError{Code: http.StatusNotFound, Message: "not found"}
+}
+
 func (m *mockImageFactoryClient) CachedIsEnterprise() bool {
 	return false
 }
@@ -238,6 +246,7 @@ type testData struct {
 	env                 map[string]string
 	talosClient         *mockTalosClient
 	imageFactoryClients *imagefactory.Clients
+	ensureSchematic     clusterimport.SchematicEnsurer
 	bundle              *secrets.Bundle
 	kubernetesVersion   string
 	talosVersion        string
@@ -267,6 +276,14 @@ func (data *testData) prepare(ctx context.Context, t *testing.T, logger *zap.Log
 		},
 	)
 
+	// The ensurer writes into the same mock factory the assertions below read back from. In
+	// production the schematic is created through Omni instead, see NewSchematicEnsurer.
+	data.ensureSchematic = func(ctx context.Context, _ string, imageSchematic schematic.Schematic) (string, error) {
+		id, _, err := data.imageFactoryClients.Primary().EnsureSchematic(ctx, imageSchematic)
+
+		return id, err
+	}
+
 	data.talosClient = newMockTalosClient(data.nodes, logger.With(zap.String("component", "talos-client")))
 }
 
@@ -279,7 +296,7 @@ func (data *testData) prepareNodes(ctx context.Context, t *testing.T) {
 	version, err := machineryconfig.ParseContractFromVersion(data.talosVersion)
 	require.NoError(t, err)
 
-	bundle, err := secrets.NewBundle(secrets.NewFixedClock(time.Now()), version)
+	bundle, err := secrets.NewBundle(secrets.NewFixedClock(time.Now()), version, secrets.WithECDSAServiceAccountKey())
 	require.NoError(t, err)
 
 	data.bundle = bundle
@@ -552,7 +569,7 @@ func TestImportContext(t *testing.T) {
 				testData.prepare(ctx, t, logger)
 			},
 			assertFunc: func(ctx context.Context, t *testing.T, logger *zap.Logger, data *testData) {
-				importContext, err := clusterimport.BuildContext(ctx, *data.input, data.omniState, data.imageFactoryClients, data.talosClient)
+				importContext, err := clusterimport.BuildContext(ctx, *data.input, data.omniState, data.ensureSchematic, data.talosClient)
 				require.NoError(t, err)
 
 				defer func() {
@@ -665,7 +682,7 @@ func TestImportContext(t *testing.T) {
 				testData.prepare(ctx, t, logger)
 			},
 			assertFunc: func(ctx context.Context, t *testing.T, logger *zap.Logger, data *testData) {
-				importContext, err := clusterimport.BuildContext(ctx, *data.input, data.omniState, data.imageFactoryClients, data.talosClient)
+				importContext, err := clusterimport.BuildContext(ctx, *data.input, data.omniState, data.ensureSchematic, data.talosClient)
 				require.NoError(t, err)
 
 				defer func() {
@@ -767,7 +784,7 @@ func TestImportContext(t *testing.T) {
 				testData.prepare(ctx, t, logger)
 			},
 			assertFunc: func(ctx context.Context, t *testing.T, logger *zap.Logger, data *testData) {
-				importContext, err := clusterimport.BuildContext(ctx, *data.input, data.omniState, data.imageFactoryClients, data.talosClient)
+				importContext, err := clusterimport.BuildContext(ctx, *data.input, data.omniState, data.ensureSchematic, data.talosClient)
 				require.NoError(t, err)
 
 				defer func() {
@@ -809,7 +826,7 @@ func TestImportContext(t *testing.T) {
 				testData.prepare(ctx, t, logger)
 			},
 			assertFunc: func(ctx context.Context, t *testing.T, logger *zap.Logger, data *testData) {
-				importContext, err := clusterimport.BuildContext(ctx, *data.input, data.omniState, data.imageFactoryClients, data.talosClient)
+				importContext, err := clusterimport.BuildContext(ctx, *data.input, data.omniState, data.ensureSchematic, data.talosClient)
 				require.Error(t, err)
 				require.Contains(t, err.Error(), "failed to collect node info")
 				require.Nil(t, importContext)
@@ -836,7 +853,7 @@ func TestImportContext(t *testing.T) {
 				testData.prepare(ctx, t, logger)
 			},
 			assertFunc: func(ctx context.Context, t *testing.T, logger *zap.Logger, data *testData) {
-				importContext, err := clusterimport.BuildContext(ctx, *data.input, data.omniState, data.imageFactoryClients, data.talosClient)
+				importContext, err := clusterimport.BuildContext(ctx, *data.input, data.omniState, data.ensureSchematic, data.talosClient)
 				require.NoError(t, err)
 
 				defer func() {
@@ -866,7 +883,7 @@ func TestImportContext(t *testing.T) {
 				testData.prepare(ctx, t, logger)
 			},
 			assertFunc: func(ctx context.Context, t *testing.T, logger *zap.Logger, data *testData) {
-				importContext, err := clusterimport.BuildContext(ctx, *data.input, data.omniState, data.imageFactoryClients, data.talosClient)
+				importContext, err := clusterimport.BuildContext(ctx, *data.input, data.omniState, data.ensureSchematic, data.talosClient)
 				require.NoError(t, err)
 
 				defer func() {
@@ -893,7 +910,7 @@ func TestImportContext(t *testing.T) {
 				testData.prepare(ctx, t, logger)
 			},
 			assertFunc: func(ctx context.Context, t *testing.T, logger *zap.Logger, data *testData) {
-				importContext, err := clusterimport.BuildContext(ctx, *data.input, data.omniState, data.imageFactoryClients, data.talosClient)
+				importContext, err := clusterimport.BuildContext(ctx, *data.input, data.omniState, data.ensureSchematic, data.talosClient)
 				require.Error(t, err)
 				require.ErrorContains(t, err, "minimum required version of talos is")
 				require.Nil(t, importContext)

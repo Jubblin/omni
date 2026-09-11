@@ -484,9 +484,12 @@ func TestMachineConfigStatusController(t *testing.T) {
 
 			awaitAllMachinesConfigured(ctx, t, testContext.State, clusterName)
 
-			// Schematic ID should be set after initial config apply
+			// Schematic ID should be set after initial config apply, and so should the
+			// image factory host: they describe the same installed image and are
+			// recorded together everywhere else.
 			rtestutils.AssertResource(ctx, t, testContext.State, id, func(res *omni.ClusterMachineConfigStatus, assert *assert.Assertions) {
 				assert.NotEmpty(res.TypedSpec().Value.SchematicId)
+				assert.NotEmpty(res.TypedSpec().Value.ImageFactoryHost)
 			})
 
 			// Mark the machine as having an invalid schematic
@@ -991,7 +994,7 @@ func TestMachineConfigStatusController(t *testing.T) {
 
 						mode := machine.ApplyConfigurationRequest_NO_REBOOT
 						if reboot {
-							//nolint:staticcheck // ApplyConfigurationRequest_REBOOT is deprecated in Talos 1.14, update the test when DefaultTalosVersion is set to 1.14
+							//nolint:staticcheck // Talos 1.9-1.13 answer an AUTO apply with REBOOT and MinTalosVersion is 1.9.0. Drop when MinTalosVersion moves past 1.13.
 							mode = machine.ApplyConfigurationRequest_REBOOT
 						}
 
@@ -1723,7 +1726,7 @@ func TestMachineConfigStatusController(t *testing.T) {
 					return nil
 				}))
 				rmock.Mock[*omni.MachineStatusSnapshot](ctx, t, st, options.WithID(id), options.Modify(func(res *omni.MachineStatusSnapshot) error {
-					res.TypedSpec().Value.MachineStatus = &machine.MachineStatusEvent{Stage: machine.MachineStatusEvent_RUNNING}
+					res.TypedSpec().Value.MachineStatus = &machine.MachineStatusEvent{Stage: machine.MachineStatusEvent_RUNNING, Status: &machine.MachineStatusEvent_MachineStatus{Ready: true}}
 					res.TypedSpec().Value.BootId = "boot-after-reboot"
 
 					return nil
@@ -2277,10 +2280,12 @@ func TestConfigUpdateLockReleasedWhenUpgradeBlocked(t *testing.T) {
 	)
 }
 
-// TestRevertRebootRequiringPatchRecoversMachine is a regression test for the flaky
-// TestIntegration/Suites/ConfigPatching/InvalidConfigPatchShouldBeReverted.
+// TestRevertRebootRequiringPatchRecoversMachine is a regression test for a machine getting stuck on a
+// reverted config patch. Its integration twin was removed with Talos 1.14, which no longer reboots on a
+// config apply, so this is the only coverage of the scenario, which stays real for machines on Talos 1.13
+// and older.
 //
-// It mirrors that scenario: a reboot-requiring config patch is applied, the machine reboots into
+// The scenario: a reboot-requiring config patch is applied, the machine reboots into
 // it, and the patch is removed before the machine confirms it. The controller has to re-apply the
 // reverted config so the machine reboots back into a good state, rather than treating it as already
 // in sync and leaving it stuck on the removed patch.
@@ -2318,7 +2323,7 @@ func TestRevertRebootRequiringPatchRecoversMachine(t *testing.T) {
 			machineServices.Get(id).OnApplyConfig = func(_ context.Context, req *machine.ApplyConfigurationRequest, _ state.State, _ string) (*machine.ApplyConfigurationResponse, error) {
 				mode := machine.ApplyConfigurationRequest_NO_REBOOT
 				if strings.Contains(string(req.GetData()), brokenMarker) {
-					//nolint:staticcheck // ApplyConfigurationRequest_REBOOT is deprecated in Talos 1.14, update the test when DefaultTalosVersion is set to 1.14
+					//nolint:staticcheck // Talos 1.9-1.13 answer an AUTO apply with REBOOT and MinTalosVersion is 1.9.0. Drop when MinTalosVersion moves past 1.13.
 					mode = machine.ApplyConfigurationRequest_REBOOT
 				}
 
@@ -2528,7 +2533,7 @@ func TestClusterLifecycleUpgrade(t *testing.T) {
 
 			// The machine is up and running with a known boot ID.
 			rmock.Mock[*omni.MachineStatusSnapshot](ctx, t, st, options.WithID(id), options.Modify(func(res *omni.MachineStatusSnapshot) error {
-				res.TypedSpec().Value.MachineStatus = &machine.MachineStatusEvent{Stage: machine.MachineStatusEvent_RUNNING}
+				res.TypedSpec().Value.MachineStatus = &machine.MachineStatusEvent{Stage: machine.MachineStatusEvent_RUNNING, Status: &machine.MachineStatusEvent_MachineStatus{Ready: true}}
 				res.TypedSpec().Value.BootId = bootID
 
 				return nil
@@ -2628,7 +2633,7 @@ func TestClusterLifecycleConvergesOnLiveVersion(t *testing.T) {
 			})
 
 			rmock.Mock[*omni.MachineStatusSnapshot](ctx, t, st, options.WithID(id), options.Modify(func(res *omni.MachineStatusSnapshot) error {
-				res.TypedSpec().Value.MachineStatus = &machine.MachineStatusEvent{Stage: machine.MachineStatusEvent_RUNNING}
+				res.TypedSpec().Value.MachineStatus = &machine.MachineStatusEvent{Stage: machine.MachineStatusEvent_RUNNING, Status: &machine.MachineStatusEvent_MachineStatus{Ready: true}}
 				res.TypedSpec().Value.BootId = "boot-converged"
 
 				return nil
@@ -2723,7 +2728,7 @@ func TestClusterLifecycleHoldsUpgradeLockUntilFinalized(t *testing.T) {
 			}))
 
 			rmock.Mock[*omni.MachineStatusSnapshot](ctx, t, st, options.WithID(id), options.Modify(func(res *omni.MachineStatusSnapshot) error {
-				res.TypedSpec().Value.MachineStatus = &machine.MachineStatusEvent{Stage: machine.MachineStatusEvent_RUNNING}
+				res.TypedSpec().Value.MachineStatus = &machine.MachineStatusEvent{Stage: machine.MachineStatusEvent_RUNNING, Status: &machine.MachineStatusEvent_MachineStatus{Ready: true}}
 				res.TypedSpec().Value.BootId = "boot-before"
 
 				return nil
@@ -2771,7 +2776,7 @@ func TestClusterLifecycleHoldsUpgradeLockUntilFinalized(t *testing.T) {
 			})
 
 			rmock.Mock[*omni.MachineStatusSnapshot](ctx, t, st, options.WithID(id), options.Modify(func(res *omni.MachineStatusSnapshot) error {
-				res.TypedSpec().Value.MachineStatus = &machine.MachineStatusEvent{Stage: machine.MachineStatusEvent_RUNNING}
+				res.TypedSpec().Value.MachineStatus = &machine.MachineStatusEvent{Stage: machine.MachineStatusEvent_RUNNING, Status: &machine.MachineStatusEvent_MachineStatus{Ready: true}}
 				res.TypedSpec().Value.BootId = "boot-after"
 
 				return nil
@@ -2796,7 +2801,7 @@ func TestClusterLifecycleHoldsUpgradeLockUntilFinalized(t *testing.T) {
 // upgrade quota, so the controller runs the cluster-lifecycle upgrade for it.
 func triggerClusterUpgrade(ctx context.Context, t *testing.T, st state.State, clusterName, id, nodeName, targetVersion string) {
 	rmock.Mock[*omni.MachineStatusSnapshot](ctx, t, st, options.WithID(id), options.Modify(func(res *omni.MachineStatusSnapshot) error {
-		res.TypedSpec().Value.MachineStatus = &machine.MachineStatusEvent{Stage: machine.MachineStatusEvent_RUNNING}
+		res.TypedSpec().Value.MachineStatus = &machine.MachineStatusEvent{Stage: machine.MachineStatusEvent_RUNNING, Status: &machine.MachineStatusEvent_MachineStatus{Ready: true}}
 		res.TypedSpec().Value.BootId = "boot-" + id
 
 		return nil
@@ -3001,7 +3006,7 @@ func TestClusterUpgradeDeferredForHighPriorityConfig(t *testing.T) {
 			// change stays pending, keeping the upgrade deferred for the whole test.
 			machineServices.ForEach(func(m *testutils.MachineServiceMock) {
 				m.OnApplyConfig = func(_ context.Context, _ *machine.ApplyConfigurationRequest, _ state.State, _ string) (*machine.ApplyConfigurationResponse, error) {
-					//nolint:staticcheck // ApplyConfigurationRequest_REBOOT is deprecated in Talos 1.14, update the test when DefaultTalosVersion is set to 1.14
+					//nolint:staticcheck // Talos 1.9-1.13 answer an AUTO apply with REBOOT and MinTalosVersion is 1.9.0. Drop when MinTalosVersion moves past 1.13.
 					mode := machine.ApplyConfigurationRequest_REBOOT
 
 					return &machine.ApplyConfigurationResponse{
@@ -3077,7 +3082,7 @@ func TestClusterUpgradeProceedsAfterHighPriorityConfigApplied(t *testing.T) {
 			// recorded and the change stops being pending.
 			addHighPriorityConfig(ctx, t, st, id)
 
-			triggerClusterUpgrade(ctx, t, st, clusterName, id, nodeName, "1.13.10")
+			triggerClusterUpgrade(ctx, t, st, clusterName, id, nodeName, "1.13.6")
 
 			// The upgrade eventually runs (boot ID recorded and a LifecycleService.Upgrade is issued), proving
 			// the deferral released once the high-priority config was applied.

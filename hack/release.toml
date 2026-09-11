@@ -6,15 +6,13 @@ github_repo = "siderolabs/omni"
 match_deps = "^github.com/((talos-systems|siderolabs)/[a-zA-Z0-9-]+)$"
 
 pre_release = true
-previous = "v1.9.0"
+previous = "v1.11.0"
 
-[notes.infra-provider-boot-assets]
-title = "Infrastructure Providers Use the Image Factory Omni Is Configured With"
+[notes.image-factory-api-token]
+title = "Image Factory API Token Authentication"
 description = """\
-Infrastructure providers used to reach the image factory themselves, at the hardcoded public URL, so an on-prem or authenticated factory was out of \
-reach, and every provider carried its own copy of the factory's URL layout and file naming. A provision step now names the asset it wants by kind, \
-platform, architecture and format. Omni creates the schematic, picks the factory that serves the machine's Talos version, works out the filename \
-including the secure boot variant, and answers with a URL and whatever headers the fetch has to carry. A provider that cannot attach a header, because \
-PXE firmware or a hypervisor download API performs the fetch, asks for a self-contained URL instead. Carrying this through the Omni client library for \
-infrastructure providers meant breaking changes, so a provider has to be updated to the new API, and once it is, it needs Omni 1.8 or newer.
+Omni can now authenticate to the image factory with an API token instead of the deprecated download and node tokens. \
+Configure it with `registries.factories.<primary|secondary>.tokenFile` (or `--primary-factory-token-file`), pointing to a file \
+containing the token; Omni watches the file and picks up rotations without a restart. Basic auth is still supported for \
+self-hosted factories using htpasswd.
 """

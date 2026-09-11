@@ -54,6 +54,7 @@ import (
 	"github.com/siderolabs/omni/internal/backend/runtime/omni/controllers/omni/clustermachine"
 	"github.com/siderolabs/omni/internal/backend/runtime/omni/controllers/omni/etcdbackup/store"
 	"github.com/siderolabs/omni/internal/backend/runtime/omni/controllers/omni/image"
+	imagefactoryctrl "github.com/siderolabs/omni/internal/backend/runtime/omni/controllers/omni/imagefactory"
 	"github.com/siderolabs/omni/internal/backend/runtime/omni/controllers/omni/infraprovider"
 	installdiskctrl "github.com/siderolabs/omni/internal/backend/runtime/omni/controllers/omni/installdisk"
 	kernelargsctrl "github.com/siderolabs/omni/internal/backend/runtime/omni/controllers/omni/kernelargs"
@@ -76,6 +77,7 @@ import (
 	"github.com/siderolabs/omni/internal/pkg/auth/actor"
 	"github.com/siderolabs/omni/internal/pkg/config"
 	newgroup "github.com/siderolabs/omni/internal/pkg/errgroup"
+	"github.com/siderolabs/omni/internal/pkg/imagefactory/tokenfile"
 	"github.com/siderolabs/omni/internal/pkg/siderolink"
 )
 
@@ -106,7 +108,7 @@ type Runtime struct {
 //
 //nolint:maintidx
 func NewRuntime(cfg *config.Params, talosClientFactory *talos.ClientFactory, dnsService *dns.Service, workloadProxyReconciler *workloadproxy.Reconciler,
-	resourceLogger *resourcelogger.Logger, imageFactoryClients *imagefactory.Clients, linkCounterDeltaCh <-chan siderolink.LinkCounterDeltas,
+	resourceLogger *resourcelogger.Logger, imageFactoryClients *imagefactory.Clients, imageFactoryTokens *tokenfile.Set, linkCounterDeltaCh <-chan siderolink.LinkCounterDeltas,
 	siderolinkEventsCh <-chan *omni.MachineStatusSnapshot, installEventCh <-chan cosiresource.ID, st *State, metricsRegistry prometheus.Registerer,
 	discoveryClientCache omnictrl.DiscoveryClientCache, kubernetesRuntime omnictrl.KubernetesRuntime, talosRuntime omnictrl.TalosClientGetter,
 	lifecycleManager *lifecycle.Manager, logger *zap.Logger,
@@ -147,7 +149,7 @@ func NewRuntime(cfg *config.Params, talosClientFactory *talos.ClientFactory, dns
 		return nil, err
 	}
 
-	clusterWorkloadProxyController, err := cluster.NewClusterWorkloadProxyController(
+	clusterWorkloadProxyController, err := cluster.NewWorkloadProxyController(
 		cfg.Services.WorkloadProxy.GetEnabled(),
 	)
 	if err != nil {
@@ -157,29 +159,30 @@ func NewRuntime(cfg *config.Params, talosClientFactory *talos.ClientFactory, dns
 	controllers := []controller.Controller{
 		&metricsctrl.UserMetricsController{},
 		omnictrl.NewCertRefreshTickController(constants.CertificateValidityTime / 10), // issue ticks at 10% of the validity, as we refresh certificates at 50% of the validity
-		omnictrl.NewClusterController(kubernetesRuntime),
+		cluster.NewCleanupController(kubernetesRuntime),
 		omnictrl.NewMachineSetController(),
 		&omnictrl.ClusterMachineIdentityController{},
-		&omnictrl.ClusterMachineStatusMetricsController{},
+		&metricsctrl.ClusterMachineStatusMetricsController{},
 		omnictrl.NewClusterMachineController(),
 		&omnictrl.ClusterMachineEncryptionController{},
-		&omnictrl.ClusterMetricsController{},
-		&omnictrl.ClusterStatusMetricsController{},
+		&metricsctrl.ClusterMetricsController{},
+		&metricsctrl.ClusterStatusMetricsController{},
 		&omnictrl.ConfigPatchCleanupController{},
-		&omnictrl.ConfigPatchMetricsController{},
+		&metricsctrl.ConfigPatchMetricsController{},
 		omnictrl.NewEtcdBackupOverallStatusController(),
 		backupController,
 		omnictrl.NewImagePullStatusController(&image.TalosImageClient{
 			TalosClientFactory: talosClientFactory,
 			NodeResolver:       dnsService,
 		}),
+		imagefactoryctrl.NewAuthController(&cfg.Registries, cfg.Account.GetName(), imageFactoryClients, imageFactoryTokens),
 		omnictrl.NewKubernetesStatusController(kubernetesRuntime, cfg.Services.Api.URL(), cfg.Services.WorkloadProxy.GetSubdomain(),
 			cfg.Services.WorkloadProxy.GetEnabled(), cfg.Services.WorkloadProxy.GetUseOmniSubdomain()),
 		&omnictrl.LoadBalancerController{
 			LBConfig: cfg.Services.LoadBalancer,
 		},
 		omnictrl.NewMachineCleanupController(),
-		omnictrl.NewMachineStatusMetricsController(cfg.Account.GetMaxRegisteredMachines()),
+		metricsctrl.NewMachineStatusMetricsController(cfg.Account.GetMaxRegisteredMachines()),
 		omnictrl.NewVersionsController(imageFactoryClients, st.Default(), cfg.Features.GetEnableTalosPreReleaseVersions(), cfg.Registries.GetKubernetes()),
 		omnictrl.NewClusterLoadBalancerController(
 			cfg.Services.LoadBalancer.GetMinPort(),
@@ -209,8 +212,8 @@ func NewRuntime(cfg *config.Params, talosClientFactory *talos.ClientFactory, dns
 		destroy.NewController[*siderolinkres.Link](optional.Some[uint](4)),
 
 		omnictrl.NewBackupDataController(),
-		omnictrl.NewClusterBootstrapStatusController(etcdBackupStoreFactory),
-		omnictrl.NewClusterConfigVersionController(),
+		cluster.NewBootstrapStatusController(etcdBackupStoreFactory),
+		cluster.NewConfigVersionController(),
 		omnictrl.NewClusterDestroyStatusController(),
 		omnictrl.NewMachineSetDestroyStatusController(),
 		omnictrl.NewClusterEndpointController(),
@@ -228,9 +231,9 @@ func NewRuntime(cfg *config.Params, talosClientFactory *talos.ClientFactory, dns
 		omnictrl.NewClusterMachineEncryptionKeyController(),
 		omnictrl.NewClusterMachineStatusController(),
 		omnictrl.NewClusterStatusController(cfg.Services.EmbeddedDiscoveryService.GetEnabled()),
-		omnictrl.NewClusterDiagnosticsController(),
-		omnictrl.NewClusterUUIDController(),
-		omnictrl.NewControlPlaneStatusController(),
+		cluster.NewDiagnosticsController(),
+		cluster.NewUUIDController(),
+		cluster.NewControlPlaneStatusController(),
 		omnictrl.NewDiscoveryServiceConfigPatchController(cfg.Services.EmbeddedDiscoveryService.GetPort()),
 		omnictrl.NewKubernetesNodeAuditController(omnictrl.NewGetKubernetesClientFunc(kubernetesRuntime), time.Minute),
 		omnictrl.NewEtcdBackupEncryptionController(),
@@ -245,7 +248,7 @@ func NewRuntime(cfg *config.Params, talosClientFactory *talos.ClientFactory, dns
 		omnictrl.NewMachineSetEtcdAuditController(talosClientFactory, time.Minute),
 		redactedmachineconfig.NewController(redactedmachineconfig.ControllerOptions{}),
 		schematic.NewConfigurationController(imageFactoryClients),
-		secrets.NewSecretsController(etcdBackupStoreFactory),
+		secrets.NewSecretsController(etcdBackupStoreFactory, useECDSAServiceAccountKeys(logger)),
 		&secrets.ImportedClusterSecretsCleanupController{},
 		secrets.NewTalosConfigController(constants.CertificateValidityTime),
 		omnictrl.NewTalosExtensionsController(imageFactoryClients),
@@ -267,6 +270,7 @@ func NewRuntime(cfg *config.Params, talosClientFactory *talos.ClientFactory, dns
 			cfg.Services.Siderolink.GetEventSinkPort(),
 			cfg.Services.Siderolink.GetLogServerPort(),
 			st.Default(),
+			cfg.Registries.Mirrors,
 		),
 		omnictrl.NewDiscoveryAffiliateDeleteTaskController(discoveryClientCache),
 		omnictrl.NewServiceAccountStatusController(),
@@ -766,4 +770,23 @@ func (it *item) Unwrap() any {
 // NewItem creates new runtime.ListItem from the resource.
 func NewItem(res *runtime.Resource) pkgruntime.ListItem {
 	return &item{BasicItem: runtime.MakeBasicItem(res.Metadata.ID, res.Metadata.Namespace, res)}
+}
+
+// devECDSAServiceAccountKeyEnvVar switches the service account keys of new clusters from RSA to ECDSA, in debug builds only.
+const devECDSAServiceAccountKeyEnvVar = "OMNI_DEV_ECDSA_SERVICE_ACCOUNT_KEY"
+
+func useECDSAServiceAccountKeys(logger *zap.Logger) bool {
+	if os.Getenv(devECDSAServiceAccountKeyEnvVar) == "" {
+		return false
+	}
+
+	if !constants.IsDebugBuild {
+		logger.Warn("environment variable is set, but this is not a debug build, ignoring", zap.String("variable", devECDSAServiceAccountKeyEnvVar))
+
+		return false
+	}
+
+	logger.Warn("generating ECDSA service account keys because of the environment variable. THIS IS NOT RECOMMENDED FOR PRODUCTION USE.", zap.String("variable", devECDSAServiceAccountKeyEnvVar))
+
+	return true
 }

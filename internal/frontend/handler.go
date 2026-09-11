@@ -27,17 +27,15 @@ const index = "/index.html"
 
 // StaticHandler serves embedded frontend files.
 type StaticHandler struct {
-	modTime             time.Time
-	imageFactoryBaseURL string
-	maxAgeSec           int
+	modTime   time.Time
+	maxAgeSec int
 }
 
 // NewStaticHandler creates new static handler.
-func NewStaticHandler(maxAgeSec int, imageFactoryBaseURL string) *StaticHandler {
+func NewStaticHandler(maxAgeSec int) *StaticHandler {
 	return &StaticHandler{
-		modTime:             time.Now(),
-		imageFactoryBaseURL: imageFactoryBaseURL,
-		maxAgeSec:           maxAgeSec,
+		modTime:   time.Now(),
+		maxAgeSec: maxAgeSec,
 	}
 }
 

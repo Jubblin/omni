@@ -36,6 +36,7 @@ import (
 	"github.com/siderolabs/talos/pkg/machinery/api/storage"
 	talosconstants "github.com/siderolabs/talos/pkg/machinery/constants"
 	"github.com/siderolabs/talos/pkg/machinery/resources/etcd"
+	talosruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap"
@@ -84,14 +85,17 @@ type machineService struct {
 	storage.UnimplementedStorageServiceServer
 
 	etcdMembers             *machine.EtcdMemberListResponse
-	bootstrapRequests       []*machine.BootstrapRequest
 	etcdRecoverRequestCount atomic.Uint64
 	files                   map[string][]string
 	serviceList             *machine.ServiceListResponse
 	etcdLeaveClusterHandler func(context.Context, *machine.EtcdLeaveClusterRequest) (*machine.EtcdLeaveClusterResponse, error)
 
-	metaKeys       map[uint32]string
-	metaWriteCount map[uint32]int
+	metaKeys            map[uint32]string
+	metaWriteCount      map[uint32]int
+	metaWriteHook       func(*machine.MetaWriteRequest) error
+	metaWriteBeforeHook func(*machine.MetaWriteRequest) error
+	disksHook           func()
+	systemDisk          bool
 
 	address      string
 	state        state.State
@@ -125,20 +129,8 @@ func (ms *machineService) ApplyConfiguration(_ context.Context, req *machine.App
 	}, nil
 }
 
-func (ms *machineService) Bootstrap(_ context.Context, req *machine.BootstrapRequest) (*machine.BootstrapResponse, error) {
-	ms.lock.Lock()
-	defer ms.lock.Unlock()
-
-	ms.bootstrapRequests = append(ms.bootstrapRequests, req)
-
+func (ms *machineService) Bootstrap(context.Context, *machine.BootstrapRequest) (*machine.BootstrapResponse, error) {
 	return &machine.BootstrapResponse{}, nil
-}
-
-func (ms *machineService) getBootstrapRequests() []*machine.BootstrapRequest {
-	ms.lock.Lock()
-	defer ms.lock.Unlock()
-
-	return ms.bootstrapRequests
 }
 
 func (ms *machineService) Reset(ctx context.Context, req *machine.ResetRequest) (*machine.ResetResponse, error) {
@@ -240,6 +232,14 @@ func (ms *machineService) Upgrade(_ context.Context, request *machine.UpgradeReq
 }
 
 func (ms *machineService) Disks(context.Context, *emptypb.Empty) (*storage.DisksResponse, error) {
+	if ms.disksHook != nil {
+		ms.disksHook()
+	}
+
+	if ms.systemDisk {
+		return &storage.DisksResponse{Messages: []*storage.Disks{{Disks: []*storage.Disk{{SystemDisk: true}}}}}, nil
+	}
+
 	return &storage.DisksResponse{}, nil
 }
 
@@ -266,9 +266,14 @@ func (ms *machineService) ServiceList(context.Context, *emptypb.Empty) (*machine
 	return ms.serviceList, nil
 }
 
-func (ms *machineService) MetaWrite(_ context.Context, req *machine.MetaWriteRequest) (*machine.MetaWriteResponse, error) {
+func (ms *machineService) MetaWrite(ctx context.Context, req *machine.MetaWriteRequest) (*machine.MetaWriteResponse, error) {
+	if ms.metaWriteBeforeHook != nil {
+		if err := ms.metaWriteBeforeHook(req); err != nil {
+			return nil, err
+		}
+	}
+
 	ms.lock.Lock()
-	defer ms.lock.Unlock()
 
 	if ms.metaKeys == nil {
 		ms.metaKeys = map[uint32]string{}
@@ -280,6 +285,21 @@ func (ms *machineService) MetaWrite(_ context.Context, req *machine.MetaWriteReq
 
 	ms.metaKeys[req.Key] = string(req.Value)
 	ms.metaWriteCount[req.Key]++
+	ms.lock.Unlock()
+
+	if err := safe.StateModify(ctx, ms.state, talosruntime.NewMetaKey(talosruntime.NamespaceName, talosruntime.MetaKeyTagToID(uint8(req.Key))), func(res *talosruntime.MetaKey) error {
+		res.TypedSpec().Value = string(req.Value)
+
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	if ms.metaWriteHook != nil {
+		if err := ms.metaWriteHook(req); err != nil {
+			return nil, err
+		}
+	}
 
 	return &machine.MetaWriteResponse{}, nil
 }

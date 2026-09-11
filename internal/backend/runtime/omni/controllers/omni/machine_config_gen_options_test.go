@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/siderolabs/omni/client/api/omni/specs"
+	"github.com/siderolabs/omni/client/pkg/constants"
 	"github.com/siderolabs/omni/client/pkg/imagefactory"
 	"github.com/siderolabs/omni/client/pkg/omni/resources/omni"
 	omnictrl "github.com/siderolabs/omni/internal/backend/runtime/omni/controllers/omni"
@@ -139,7 +140,7 @@ func TestMachineConfigGenOptionsFactoryHost(t *testing.T) {
 			testutils.WithRuntime(
 				ctx, t, testutils.TestOptions{},
 				func(ctx context.Context, tc testutils.TestContext) {
-					primary, err := imagefactory.NewClient("https://"+primaryFactoryHost, "", "")
+					primary, err := imagefactory.NewClient("https://"+primaryFactoryHost, imagefactory.Auth{})
 					require.NoError(t, err)
 
 					// no TalosVersion resources are created, so ForTalosVersion always resolves to the primary
@@ -148,7 +149,7 @@ func TestMachineConfigGenOptionsFactoryHost(t *testing.T) {
 					if tt.withSecondary {
 						var secondary *imagefactory.Client
 
-						secondary, err = imagefactory.NewClient("https://"+secondaryFactoryHost, "", "")
+						secondary, err = imagefactory.NewClient("https://"+secondaryFactoryHost, imagefactory.Auth{})
 						require.NoError(t, err)
 
 						clients.SetSecondary(secondary)
@@ -204,6 +205,7 @@ func TestMachineConfigGenOptionsFactoryHost(t *testing.T) {
 
 					rtestutils.AssertResource(ctx, t, tc.State, machineID, func(res *omni.MachineConfigGenOptions, assertions *assert.Assertions) {
 						assertions.Equal(tt.expectedFactoryHost, res.TypedSpec().Value.InstallImage.GetImageFactoryHost())
+						assertions.Equal(constants.DefaultTalosVersion, res.TypedSpec().Value.TalosVersion)
 					})
 				},
 			)

@@ -39,14 +39,14 @@ else
   LATEST_STABLE_OMNI=$(head -n 1 <<<"${STABLE_OMNI_TAGS}")
 fi
 
-export TALOS_VERSION=1.13.8
-export KUBERNETES_VERSION=1.36.3
+export TALOS_VERSION=1.13.10
+export KUBERNETES_VERSION=1.36.4
 # To use in:
 # - Omni upgrade tests, to prevent Talos changes interfering with Omni changes
 # - Talos minor upgrade tests
-export STABLE_TALOS_VERSION=1.12.11
+export STABLE_TALOS_VERSION=1.12.12
 export ANOTHER_OMNI_VERSION="${ANOTHER_OMNI_VERSION:-$LATEST_STABLE_OMNI}"
-export ANOTHER_KUBERNETES_VERSION=1.35.7
+export ANOTHER_KUBERNETES_VERSION=1.35.8
 
 export INTEGRATION_PREPARE_TEST_ARGS="${INTEGRATION_PREPARE_TEST_ARGS:-}"
 export ARTIFACTS=_out
@@ -115,11 +115,10 @@ export REGISTRY_MIRROR_CONFIG=""
 export REGISTRY_MIRRORS_BODY=""
 export IMPORTED_CLUSTER_ARGS=()
 export IMAGE_FACTORY_PUBLIC_URL="https://factory.talos.dev"
-export IMAGE_FACTORY_ENTERPRISE_URL="https://factory.siderolabs.com"
 export WITH_IMAGE_FACTORY_ENTERPRISE="${WITH_IMAGE_FACTORY_ENTERPRISE:-false}"
+export IMAGE_FACTORY_ENTERPRISE_ENV="${IMAGE_FACTORY_ENTERPRISE_ENV:-staging}" # staging or prod, selects the enterprise factory URL and its token
 export OMNI_IMAGE_FACTORY_BASE_URL="${IMAGE_FACTORY_PUBLIC_URL}"
 export FACTORY_API_URL="${OMNI_IMAGE_FACTORY_BASE_URL}"
-export FACTORY_IMAGE_URL="${OMNI_IMAGE_FACTORY_BASE_URL}"
 export FACTORY_CURL_AUTH="${FACTORY_CURL_AUTH:-}"
 # Basic-auth args for curl calls against the factory schematic API. Empty for the public factory, so it expands to nothing when unset.
 FACTORY_CURL_ARGS=()
@@ -174,6 +173,7 @@ function configure_registry_mirrors() {
 function common_cleanup() {
   cd "${RUN_DIR}"
   rm -rf "${ARTIFACTS}/omni.db" "${ARTIFACTS}/etcd/"
+  [[ -z "${OMNI_IMAGE_FACTORY_TOKEN_DIR:-}" ]] || rm -rf "${OMNI_IMAGE_FACTORY_TOKEN_DIR}"
 
   if [[ $PARTIAL_CONFIG_SERVER_PID -ne 0 ]]; then
     kill -9 "$PARTIAL_CONFIG_SERVER_PID" || true
@@ -202,15 +202,27 @@ function prepare_vault() {
   # Start Vault.
   docker run --rm -d --cap-add=IPC_LOCK -p 8200:8200 -e VAULT_DEV_ROOT_TOKEN_ID="${VAULT_TOKEN}" --name "${VAULT_CONTAINER_NAME}" "${VAULT_DOCKER_IMAGE}"
 
-  sleep 10
+  local i
+  for i in $(seq 1 30); do
+    if curl -sf "${VAULT_ADDR}/v1/sys/health" >/dev/null; then
+      break
+    fi
+
+    if [[ "$i" -eq 30 ]]; then
+      echo "Error: Vault did not become ready in time" >&2
+      docker logs "${VAULT_CONTAINER_NAME}" >&2 || true
+
+      return 1
+    fi
+
+    sleep 1
+  done
 
   # Load key into Vault.
   docker cp ./internal/backend/runtime/omni/testdata/pgp/old_key.private "${VAULT_CONTAINER_NAME}":/tmp/old_key.private
   docker exec -e VAULT_ADDR="${VAULT_ADDR}" -e VAULT_TOKEN="${VAULT_TOKEN}" "${VAULT_CONTAINER_NAME}" \
     vault kv put -mount=secret omni-private-key \
     private-key=@/tmp/old_key.private
-
-  sleep 5
 }
 
 function vault_cleanup() {
@@ -347,11 +359,16 @@ function minio_cleanup() {
 }
 
 function prepare_omni_config() {
-  # Credentials are passed to Omni via OMNI_IMAGE_FACTORY_USERNAME/PASSWORD so they stay out of the config.yaml that is uploaded as a CI artifact.
+  # The config.yaml is uploaded as a CI artifact, so the factory token stays in a file outside the uploaded directories.
   local registries_body=""
 
-  if [[ -n "${OMNI_IMAGE_FACTORY_BASE_URL:-}" ]]; then
-    registries_body+="  imageFactoryBaseURL: ${OMNI_IMAGE_FACTORY_BASE_URL}"$'\n'
+  registries_body+="  factories:"$'\n'
+  registries_body+="    primary:"$'\n'
+  registries_body+="      url: ${OMNI_IMAGE_FACTORY_BASE_URL}"$'\n'
+
+  if [[ -n "${OMNI_IMAGE_FACTORY_TOKEN_FILE:-}" ]]; then
+    registries_body+="      tokenFile: ${OMNI_IMAGE_FACTORY_TOKEN_FILE}"$'\n'
+    registries_body+="      machineTokenTTL: 8h"$'\n' # short-lived machine tokens, so that the test runs do not fill the factory's token limit
   fi
 
   registries_body+="${REGISTRY_MIRRORS_BODY}"
@@ -495,14 +512,25 @@ function create_machines() {
     cluster_create_args+=(
       "--with-tpm2"
       "--disk-encryption-key-types=tpm"
-      "--iso-path=${FACTORY_IMAGE_URL}/image/${schematic_id}/v${talos_version}/metal-amd64-secureboot.iso"
+      "--iso-path=$(download_factory_image "${schematic_id}" "${talos_version}" metal-amd64-secureboot.iso)"
     )
   else
-    cluster_create_args+=("--iso-path=${FACTORY_IMAGE_URL}/image/${schematic_id}/v${talos_version}/metal-amd64.iso")
+    cluster_create_args+=("--iso-path=$(download_factory_image "${schematic_id}" "${talos_version}" metal-amd64.iso)")
   fi
 
   "${ARTIFACTS}/talosctl" cluster create dev \
     "${cluster_create_args[@]}"
+}
+
+function version_at_least() {
+  local version="${1#v}"
+  local want_major="$2"
+  local want_minor="$3"
+  local major minor
+
+  IFS='.' read -r major minor _ <<<"${version}"
+
+  ((major > want_major || (major == want_major && minor >= want_minor)))
 }
 
 function create_talos_cluster { # args: name, cp_count, wk_count, cidr, talos_version, skip_kubeconfig (true/false), allow_scheduling_on_control_planes (true/false)
@@ -552,7 +580,12 @@ function create_talos_cluster { # args: name, cp_count, wk_count, cidr, talos_ve
   )
 
   if [[ "${allow_scheduling_on_control_planes}" == "true" ]]; then
-    cluster_create_args+=("--config-patch-control-plane={\"cluster\":{\"allowSchedulingOnControlPlanes\":true}}")
+    if version_at_least "${talos_version}" 1 14; then
+      # shellcheck disable=SC2016
+      cluster_create_args+=('--config-patch-control-plane={"apiVersion":"v1alpha1","kind":"KubeNodeConfig","taints":{"node-role.kubernetes.io/control-plane":{"$patch":"delete"}}}')
+    else
+      cluster_create_args+=('--config-patch-control-plane={"cluster":{"allowSchedulingOnControlPlanes":true}}')
+    fi
   fi
 
   "${ARTIFACTS}/talosctl" cluster create dev \
@@ -570,24 +603,48 @@ function set_factory_curl_args() {
   fi
 }
 
+# Downloads an image from the factory once and prints its path, so that the factory credentials stay out of the
+# URLs given to talosctl, which names its cache files after them.
+function download_factory_image() { # args: schematic_id, talos_version, file_name
+  local path="${ARTIFACTS}/images/$1-v$2-$3"
+
+  if [[ ! -f "${path}" ]]; then
+    mkdir -p "${ARTIFACTS}/images"
+    set_factory_curl_args
+    curl -fsSL "${FACTORY_CURL_ARGS[@]}" -o "${path}.tmp" "${FACTORY_API_URL}/image/$1/v$2/$3" || return 1
+    mv "${path}.tmp" "${path}"
+  fi
+
+  echo "${path}"
+}
+
 function configure_image_factory() {
   if [[ "${WITH_IMAGE_FACTORY_ENTERPRISE}" != "true" ]]; then
     return
   fi
 
-  # Configure env vars for Image Factory Enterprise
-  : "${IMAGE_FACTORY_ENTERPRISE_USERNAME:?IMAGE_FACTORY_ENTERPRISE_USERNAME must be set when WITH_IMAGE_FACTORY_ENTERPRISE=true}"
-  : "${IMAGE_FACTORY_ENTERPRISE_PASSWORD:?IMAGE_FACTORY_ENTERPRISE_PASSWORD must be set when WITH_IMAGE_FACTORY_ENTERPRISE=true}"
-  export OMNI_IMAGE_FACTORY_BASE_URL="${IMAGE_FACTORY_ENTERPRISE_URL}"
-  export OMNI_IMAGE_FACTORY_USERNAME="${IMAGE_FACTORY_ENTERPRISE_USERNAME}"
-  export OMNI_IMAGE_FACTORY_PASSWORD="${IMAGE_FACTORY_ENTERPRISE_PASSWORD}"
+  case "${IMAGE_FACTORY_ENTERPRISE_ENV}" in
+    staging) export OMNI_IMAGE_FACTORY_BASE_URL="https://factory-enterprise.staging.talos.dev" ;;
+    prod) export OMNI_IMAGE_FACTORY_BASE_URL="https://factory.siderolabs.com" ;;
+    *)
+      echo "unknown image factory enterprise environment: ${IMAGE_FACTORY_ENTERPRISE_ENV}" >&2
+      return 1
+      ;;
+  esac
 
+  local token_var="IMAGE_FACTORY_ENTERPRISE_${IMAGE_FACTORY_ENTERPRISE_ENV^^}_TOKEN"
+  local token="${!token_var:?${token_var} must be set when WITH_IMAGE_FACTORY_ENTERPRISE=true}"
+
+  # Omni reads the token from a file and watches its directory, so the file gets a directory of its own, outside the
+  # directories uploaded as CI artifacts.
+  OMNI_IMAGE_FACTORY_TOKEN_DIR=$(mktemp -d)
+  export OMNI_IMAGE_FACTORY_TOKEN_DIR
+  export OMNI_IMAGE_FACTORY_TOKEN_FILE="${OMNI_IMAGE_FACTORY_TOKEN_DIR}/token"
+  printf '%s' "${token}" >"${OMNI_IMAGE_FACTORY_TOKEN_FILE}"
+
+  # The factory accepts the token as the basic auth password, the username is ignored.
   export FACTORY_API_URL="${OMNI_IMAGE_FACTORY_BASE_URL}"
-  export FACTORY_CURL_AUTH="${OMNI_IMAGE_FACTORY_USERNAME}:${OMNI_IMAGE_FACTORY_PASSWORD}"
-
-  local proto="${OMNI_IMAGE_FACTORY_BASE_URL%%://*}"
-  local host="${OMNI_IMAGE_FACTORY_BASE_URL#*://}"
-  export FACTORY_IMAGE_URL="${proto}://${OMNI_IMAGE_FACTORY_USERNAME}:${OMNI_IMAGE_FACTORY_PASSWORD}@${host}"
+  export FACTORY_CURL_AUTH="token:${token}"
 }
 
 # No cleanup here, as it runs in the CI as a container in a pod.

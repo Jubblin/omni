@@ -9,11 +9,9 @@ package app
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"strings"
 
 	"github.com/cosi-project/runtime/pkg/resource"
-	"github.com/cosi-project/runtime/pkg/safe"
 	"github.com/go-logr/zapr"
 	grpc_prometheus "github.com/grpc-ecosystem/go-grpc-prometheus"
 	"github.com/prometheus/client_golang/prometheus"
@@ -41,8 +39,10 @@ import (
 	"github.com/siderolabs/omni/internal/pkg/auth/user"
 	"github.com/siderolabs/omni/internal/pkg/config"
 	"github.com/siderolabs/omni/internal/pkg/ctxstore"
+	"github.com/siderolabs/omni/internal/pkg/errgroup"
 	"github.com/siderolabs/omni/internal/pkg/eula"
 	"github.com/siderolabs/omni/internal/pkg/features"
+	"github.com/siderolabs/omni/internal/pkg/imagefactory/tokenfile"
 	"github.com/siderolabs/omni/internal/pkg/siderolink"
 )
 
@@ -86,9 +86,7 @@ func Run(ctx context.Context, state *omni.State, cfg *config.Params, logger *zap
 		}
 	}
 
-	primaryFactory := cfg.Registries.GetPrimaryFactory()
-
-	imageFactoryClients, err := setupImageFactoryClients(cfg, state)
+	imageFactoryClients, factoryTokenFiles, err := setupImageFactoryClients(cfg, state, logger.With(logging.Component("image_factory_token")))
 	if err != nil {
 		return err
 	}
@@ -113,7 +111,7 @@ func Run(ctx context.Context, state *omni.State, cfg *config.Params, logger *zap
 
 	omniRuntime, err := omni.NewRuntime(
 		cfg, talosClientFactory, dnsService, workloadProxyReconciler, resourceLogger,
-		imageFactoryClients, linkCounterDeltaCh, siderolinkEventsCh, installEventCh, state,
+		imageFactoryClients, factoryTokenFiles, linkCounterDeltaCh, siderolinkEventsCh, installEventCh, state,
 		prometheus.DefaultRegisterer, discoveryClientCache, kubernetesRuntime, talosRuntime,
 		lifecycleManager, logger.With(logging.Component("omni_runtime")),
 	)
@@ -168,34 +166,32 @@ func Run(ctx context.Context, state *omni.State, cfg *config.Params, logger *zap
 		return fmt.Errorf("failed to write auth parameters to state: %w", err)
 	}
 
-	if err = ensureImageFactoryAuthResources(ctx, state, cfg); err != nil {
-		return fmt.Errorf("failed to ensure ImageFactoryAuth resources: %w", err)
-	}
-
-	factoryURLs, err := resolveFactoryURLs(&cfg.Registries)
+	factoryURLs, err := resolveFactories(&cfg.Registries)
 	if err != nil {
 		return err
 	}
 
 	if err = features.UpdateResources(ctx, state.Default(), logger, features.Params{
-		WorkloadProxyEnabled:            cfg.Services.WorkloadProxy.GetEnabled(),
-		EmbeddedDiscoveryServiceEnabled: cfg.Services.EmbeddedDiscoveryService.GetEnabled(),
-		EtcdBackupTickInterval:          cfg.EtcdBackup.GetTickInterval(),
-		EtcdBackupMinInterval:           cfg.EtcdBackup.GetMinInterval(),
-		EtcdBackupMaxInterval:           cfg.EtcdBackup.GetMaxInterval(),
-		AuditLogEnabled:                 cfg.Logs.Audit.GetEnabled(),
-		ImageFactoryBaseURL:             primaryFactory.GetUrl(),
-		ImageFactoryPXEBaseURL:          factoryURLs.primaryPXE,
-		SecondaryImageFactoryBaseURL:    factoryURLs.secondaryBase,
-		SecondaryImageFactoryPXEBaseURL: factoryURLs.secondaryPXE,
-		UserPilotAppToken:               cfg.Account.UserPilot.GetAppToken(),
-		PosthogAPIKey:                   cfg.Account.Posthog.GetApiKey(),
-		PosthogAPIHost:                  cfg.Account.Posthog.GetApiHost(),
-		StripeEnabled:                   cfg.Logs.Stripe.GetEnabled(),
-		StripeMinCommit:                 cfg.Logs.Stripe.GetMinCommit(),
-		AccountID:                       cfg.Account.GetId(),
-		AccountName:                     cfg.Account.GetName(),
-		TalosPreReleaseVersionsEnabled:  cfg.Features.GetEnableTalosPreReleaseVersions(),
+		WorkloadProxyEnabled:              cfg.Services.WorkloadProxy.GetEnabled(),
+		EmbeddedDiscoveryServiceEnabled:   cfg.Services.EmbeddedDiscoveryService.GetEnabled(),
+		EtcdBackupTickInterval:            cfg.EtcdBackup.GetTickInterval(),
+		EtcdBackupMinInterval:             cfg.EtcdBackup.GetMinInterval(),
+		EtcdBackupMaxInterval:             cfg.EtcdBackup.GetMaxInterval(),
+		AuditLogEnabled:                   cfg.Logs.Audit.GetEnabled(),
+		ImageFactoryBaseURL:               factoryURLs.primaryBase,
+		ImageFactoryPXEBaseURL:            factoryURLs.primaryPXE,
+		ImageFactoryRequiresAuth:          factoryURLs.primaryRequiresAuth,
+		SecondaryImageFactoryBaseURL:      factoryURLs.secondaryBase,
+		SecondaryImageFactoryPXEBaseURL:   factoryURLs.secondaryPXE,
+		SecondaryImageFactoryRequiresAuth: factoryURLs.secondaryRequiresAuth,
+		UserPilotAppToken:                 cfg.Account.UserPilot.GetAppToken(),
+		PosthogAPIKey:                     cfg.Account.Posthog.GetApiKey(),
+		PosthogAPIHost:                    cfg.Account.Posthog.GetApiHost(),
+		StripeEnabled:                     cfg.Logs.Stripe.GetEnabled(),
+		StripeMinCommit:                   cfg.Logs.Stripe.GetMinCommit(),
+		AccountID:                         cfg.Account.GetId(),
+		AccountName:                       cfg.Account.GetName(),
+		TalosPreReleaseVersionsEnabled:    cfg.Features.GetEnableTalosPreReleaseVersions(),
 	}); err != nil {
 		return fmt.Errorf("failed to update features config resources: %w", err)
 	}
@@ -223,69 +219,36 @@ func Run(ctx context.Context, state *omni.State, cfg *config.Params, logger *zap
 		return fmt.Errorf("failed to create server: %w", err)
 	}
 
-	if err := server.Run(ctx); err != nil {
-		return fmt.Errorf("failed to run server: %w", err)
-	}
+	eg, ctx := errgroup.WithContext(ctx)
 
-	return nil
-}
+	// The image factory token files are followed for the lifetime of the server, so that a rotated
+	// token reaches the factory clients and the machine configs without a restart.
+	eg.Go(func() error { return factoryTokenFiles.Run(ctx) })
 
-// ensureImageFactoryAuthResources creates an ImageFactoryAuth resource for each configured factory that
-// has credentials, and prunes the resources of the factories which are no longer configured.
-func ensureImageFactoryAuthResources(ctx context.Context, state *omni.State, cfg *config.Params) error {
-	factories := []config.Factory{cfg.Registries.GetPrimaryFactory()}
-
-	if secondary, ok := cfg.Registries.GetSecondaryFactory(); ok {
-		factories = append(factories, secondary)
-	}
-
-	visited := map[string]struct{}{}
-
-	for _, factory := range factories {
-		if factory.GetUsername() == "" || factory.GetPassword() == "" {
-			continue
+	eg.Go(func() error {
+		if err := server.Run(ctx); err != nil {
+			return fmt.Errorf("failed to run server: %w", err)
 		}
 
-		res := omnires.NewImageFactoryAuth(factory.GetUrl())
+		return nil
+	})
 
-		visited[res.Metadata().ID()] = struct{}{}
-
-		if err := safe.StateModify(ctx, state.Default(), res, func(res *omnires.ImageFactoryAuth) error {
-			res.TypedSpec().Value.Username = factory.GetUsername()
-			res.TypedSpec().Value.Password = factory.GetPassword()
-
-			return nil
-		}); err != nil {
-			return fmt.Errorf("failed to modify ImageFactoryAuth resource: %w", err)
-		}
-	}
-
-	auths, err := safe.ReaderListAll[*omnires.ImageFactoryAuth](ctx, state.Default())
-	if err != nil {
-		return fmt.Errorf("failed to list ImageFactoryAuth resources: %w", err)
-	}
-
-	for auth := range auths.All() {
-		if _, ok := visited[auth.Metadata().ID()]; !ok {
-			if err := state.Default().Destroy(ctx, auth.Metadata()); err != nil {
-				return fmt.Errorf("failed to delete ImageFactoryAuth resource %s: %w", auth.Metadata().ID(), err)
-			}
-		}
-	}
-
-	return nil
+	return eg.Wait()
 }
 
 // factoryURLs holds the image factory endpoints published to the frontend via FeaturesConfig.
 type factoryURLs struct {
-	primaryPXE    *url.URL
-	secondaryBase string
-	secondaryPXE  string
+	primaryBase           string
+	primaryPXE            string
+	secondaryBase         string
+	secondaryPXE          string
+	primaryRequiresAuth   bool
+	secondaryRequiresAuth bool
 }
 
-// resolveFactoryURLs derives the PXE endpoints of the configured image factories and validates that
+// resolveFactories derives the PXE endpoints of the configured image factories and validates that
 // the primary and the secondary factory are actually distinct.
-func resolveFactoryURLs(registries *config.Registries) (factoryURLs, error) {
+func resolveFactories(registries *config.Registries) (factoryURLs, error) {
 	primary := registries.GetPrimaryFactory()
 
 	primaryPXE, err := primary.PXEBaseURL()
@@ -293,7 +256,11 @@ func resolveFactoryURLs(registries *config.Registries) (factoryURLs, error) {
 		return factoryURLs{}, fmt.Errorf("failed to get image factory PXE base URL: %w", err)
 	}
 
-	res := factoryURLs{primaryPXE: primaryPXE}
+	res := factoryURLs{
+		primaryBase:         primary.GetUrl(),
+		primaryPXE:          primaryPXE.String(),
+		primaryRequiresAuth: primary.RequiresAuth(),
+	}
 
 	secondary, ok := registries.GetSecondaryFactory()
 	if !ok {
@@ -311,21 +278,24 @@ func resolveFactoryURLs(registries *config.Registries) (factoryURLs, error) {
 
 	res.secondaryBase = secondary.GetUrl()
 	res.secondaryPXE = secondaryPXE.String()
+	res.secondaryRequiresAuth = secondary.RequiresAuth()
 
 	return res, nil
 }
 
-// setupImageFactoryClients builds the image factory clients for the primary and (optional) secondary factories.
-func setupImageFactoryClients(cfg *config.Params, state *omni.State) (*imagefactory.Clients, error) {
+// setupImageFactoryClients builds the image factory clients for the primary and (optional) secondary
+// factories, together with the token files they authenticate with, which the caller has to run.
+func setupImageFactoryClients(cfg *config.Params, state *omni.State, logger *zap.Logger) (*imagefactory.Clients, *tokenfile.Set, error) {
 	primaryFactory := cfg.Registries.GetPrimaryFactory()
 
-	imageFactoryClient, err := imagefactory.NewClient(
-		primaryFactory.GetUrl(),
-		primaryFactory.GetUsername(),
-		primaryFactory.GetPassword(),
-	)
+	primaryAuth, primaryToken, err := factoryAuth(primaryFactory, logger)
 	if err != nil {
-		return nil, fmt.Errorf("failed to set up image factory client: %w", err)
+		return nil, nil, err
+	}
+
+	imageFactoryClient, err := imagefactory.NewClient(primaryFactory.GetUrl(), primaryAuth)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to set up image factory client: %w", err)
 	}
 
 	clients := imagefactory.NewClients(
@@ -333,20 +303,42 @@ func setupImageFactoryClients(cfg *config.Params, state *omni.State) (*imagefact
 		imageFactoryClient,
 	)
 
-	if secondaryFactory, ok := cfg.Registries.GetSecondaryFactory(); ok {
-		var secondaryFactoryClient *imagefactory.Client
+	var secondaryToken *tokenfile.Token
 
-		secondaryFactoryClient, err = imagefactory.NewClient(
-			secondaryFactory.GetUrl(),
-			secondaryFactory.GetUsername(),
-			secondaryFactory.GetPassword(),
-		)
+	if secondaryFactory, ok := cfg.Registries.GetSecondaryFactory(); ok {
+		var secondaryAuth imagefactory.Auth
+
+		secondaryAuth, secondaryToken, err = factoryAuth(secondaryFactory, logger)
 		if err != nil {
-			return nil, fmt.Errorf("failed to set up secondary image factory client: %w", err)
+			return nil, nil, err
+		}
+
+		secondaryFactoryClient, err := imagefactory.NewClient(secondaryFactory.GetUrl(), secondaryAuth)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to set up secondary image factory client: %w", err)
 		}
 
 		clients.SetSecondary(secondaryFactoryClient)
 	}
 
-	return clients, nil
+	return clients, tokenfile.NewSet(primaryToken, secondaryToken), nil
+}
+
+// factoryAuth is what the configuration says Omni authenticates to the factory with, and the token
+// file behind it, if any. The file is loaded here, so that a factory Omni cannot authenticate to fails
+// at startup.
+func factoryAuth(factory config.Factory, logger *zap.Logger) (imagefactory.Auth, *tokenfile.Token, error) {
+	if path := factory.GetTokenFile(); path != "" {
+		token, err := tokenfile.Load(imagefactory.NormalizeFactoryURL(factory.GetUrl()), path, logger)
+		if err != nil {
+			return imagefactory.Auth{}, nil, fmt.Errorf("failed to load the token of image factory %q: %w", factory.GetUrl(), err)
+		}
+
+		return imagefactory.Auth{TokenSource: token.Get}, token, nil
+	}
+
+	return imagefactory.Auth{
+		Username: factory.GetUsername(),
+		Password: factory.GetPassword(),
+	}, nil, nil
 }

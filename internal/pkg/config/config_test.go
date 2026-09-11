@@ -24,6 +24,7 @@ import (
 
 	"github.com/siderolabs/omni/client/pkg/omni/resources/omni"
 	"github.com/siderolabs/omni/internal/pkg/config"
+	omnijsonschema "github.com/siderolabs/omni/internal/pkg/jsonschema"
 )
 
 //go:embed testdata/config-full.yaml
@@ -102,17 +103,50 @@ func TestValidateStateConfig(t *testing.T) {
 	assert.NoError(t, cfg.ValidateState(ctx, state))
 }
 
+// validateConfigCase is one config-validation expectation: load `config`, apply
+// `configModifyFunc`, then require that loading or validation fails with the named substring, or
+// that both succeed when neither is set.
+type validateConfigCase struct {
+	name             string
+	configModifyFunc func(cfg *config.Params)
+	validateErr      string
+	loadErr          string
+	config           []byte
+}
+
+func (tt validateConfigCase) run(t *testing.T, schema *omnijsonschema.Schema) {
+	cfg, err := config.FromBytes(tt.config)
+	if tt.loadErr != "" {
+		require.ErrorContains(t, err, tt.loadErr)
+
+		return
+	}
+
+	if tt.configModifyFunc != nil {
+		tt.configModifyFunc(cfg)
+	}
+
+	require.NoError(t, err)
+
+	err = cfg.Validate(schema)
+
+	if tt.validateErr != "" {
+		var validationErr *jsonschema.ValidationError
+
+		require.ErrorAs(t, err, &validationErr)
+		require.ErrorContains(t, err, tt.validateErr)
+
+		return
+	}
+
+	require.NoError(t, err)
+}
+
 func TestValidateConfig(t *testing.T) {
 	schema, parseErr := config.ParseSchema()
 	require.NoError(t, parseErr)
 
-	for _, tt := range []struct {
-		name             string
-		configModifyFunc func(cfg *config.Params)
-		validateErr      string
-		loadErr          string
-		config           []byte
-	}{
+	for _, tt := range []validateConfigCase{
 		// --- Valid configs ---
 
 		{
@@ -262,7 +296,14 @@ func TestValidateConfig(t *testing.T) {
 			config: []byte(`storage:
   sqlite:
     extraParams: "&bad"`),
-			validateErr: `config value ".storage.sqlite.extraParams" or flag "--sqlite-storage-extra-params": must not start with '&'`,
+			validateErr: `config value ".storage.sqlite.extraParams" or flag "--sqlite-storage-extra-params": must not start with '?' or '&'`,
+		},
+		{
+			name: "pattern: sqlite extra params starts with ?",
+			config: []byte(`storage:
+  sqlite:
+    extraParams: "?bad"`),
+			validateErr: `config value ".storage.sqlite.extraParams" or flag "--sqlite-storage-extra-params": must not start with '?' or '&'`,
 		},
 
 		// --- if/then/else + not (kept as-is for now, TODO: move to Go validation) ---
@@ -277,7 +318,20 @@ func TestValidateConfig(t *testing.T) {
 			config:      backups,
 			validateErr: "'not' failed",
 		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.run(t, schema)
+		})
+	}
+}
 
+// TestValidateFactoryAuthConfig covers the basic auth credentials a factory may be configured with,
+// which must be complete.
+func TestValidateFactoryAuthConfig(t *testing.T) {
+	schema, parseErr := config.ParseSchema()
+	require.NoError(t, parseErr)
+
+	for _, tt := range []validateConfigCase{
 		{
 			name:   "image factory username without password",
 			config: configFull,
@@ -315,35 +369,59 @@ func TestValidateConfig(t *testing.T) {
 			},
 			validateErr: `config value ".registries.factories.secondary.password" or flag "--secondary-factory-password": is required when "username" is set`,
 		},
+		{
+			name:   "primary factory with both a token file and basic auth",
+			config: configFull,
+			configModifyFunc: func(cfg *config.Params) {
+				cfg.Registries.Factories.Primary.SetUsername("user")
+				cfg.Registries.Factories.Primary.SetPassword("pass")
+				cfg.Registries.Factories.Primary.SetTokenFile("/run/secrets/factory-token")
+			},
+			validateErr: "'not' failed",
+		},
+		{
+			name:   "secondary factory with both a token file and basic auth",
+			config: configFull,
+			configModifyFunc: func(cfg *config.Params) {
+				var f config.Factory
+
+				f.SetUrl("https://factory.secondary.example.com")
+				f.SetUsername("secondary-user")
+				f.SetPassword("secondary-pass")
+				f.SetTokenFile("/run/secrets/secondary-factory-token")
+
+				cfg.Registries.Factories.Secondary = f
+			},
+			validateErr: "'not' failed",
+		},
+		{
+			name:   "factory with a token file and no basic auth",
+			config: configFull,
+			configModifyFunc: func(cfg *config.Params) {
+				cfg.Registries.Factories.Primary.SetTokenFile("/run/secrets/factory-token")
+			},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg, err := config.FromBytes(tt.config)
-			if tt.loadErr != "" {
-				require.ErrorContains(t, err, tt.loadErr)
-
-				return
-			}
-
-			if tt.configModifyFunc != nil {
-				tt.configModifyFunc(cfg)
-			}
-
-			require.NoError(t, err)
-
-			err = cfg.Validate(schema)
-
-			if tt.validateErr != "" {
-				var validationErr *jsonschema.ValidationError
-
-				require.ErrorAs(t, err, &validationErr)
-				require.ErrorContains(t, err, tt.validateErr)
-
-				return
-			}
-
-			require.NoError(t, err)
+			tt.run(t, schema)
 		})
 	}
+}
+
+func TestFactoryRequiresAuth(t *testing.T) {
+	t.Parallel()
+
+	var f config.Factory
+
+	assert.False(t, f.RequiresAuth())
+
+	f.SetTokenFile("/run/secrets/factory-token")
+	assert.True(t, f.RequiresAuth())
+
+	f = config.Factory{}
+	f.SetUsername("user")
+	f.SetPassword("pass")
+	assert.True(t, f.RequiresAuth())
 }
 
 func TestServiceURL(t *testing.T) {
@@ -590,7 +668,7 @@ func TestSchemaDefaults(t *testing.T) {
 	assert.Equal(t, "_out/omni.db", p.Storage.Default.Boltdb.GetPath())
 
 	// storage.sqlite
-	assert.Equal(t, "_txlock=immediate&_pragma=busy_timeout(50000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", p.Storage.Sqlite.GetExperimentalBaseParams())
+	assert.Equal(t, "", p.Storage.Sqlite.GetExperimentalBaseParams())
 	assert.Equal(t, 4, p.Storage.Sqlite.GetCachedPoolSize())
 	assert.Equal(t, 64, p.Storage.Sqlite.GetPoolSize())
 	assert.Equal(t, 2*time.Minute, p.Storage.Sqlite.Metrics.GetRefreshInterval())
@@ -631,6 +709,23 @@ registries:
 
 		_, hasSecondary := p.Registries.GetSecondaryFactory()
 		assert.False(t, hasSecondary)
+	})
+
+	t.Run("machine token lifetime with the deprecated URL", func(t *testing.T) {
+		p, err := config.FromBytes([]byte(`
+registries:
+  imageFactoryBaseURL: https://old.example.com
+  factories:
+    primary:
+      tokenFile: /run/secrets/factory-token
+      machineTokenTTL: 4h
+`))
+		require.NoError(t, err)
+
+		primary := p.Registries.GetPrimaryFactory()
+		assert.Equal(t, "https://old.example.com", primary.GetUrl())
+		assert.Equal(t, "/run/secrets/factory-token", primary.GetTokenFile())
+		assert.Equal(t, 4*time.Hour, primary.GetMachineTokenTTL())
 	})
 
 	t.Run("primary wins over deprecated", func(t *testing.T) {
@@ -780,6 +875,26 @@ registries:
 		require.True(t, ok)
 		assert.Equal(t, "env-secondary-user", secondary.GetUsername())
 		assert.Equal(t, "env-secondary-pass", secondary.GetPassword())
+	})
+
+	t.Run("a token file replaces the deprecated credentials instead of joining them", func(t *testing.T) {
+		// An operator moving from the deprecated flat pair to a token adds the token without
+		// removing the pair. The factory takes one or the other, so the pair must not be carried
+		// over next to the token.
+		cfg := initConfig(t, `
+registries:
+  imageFactoryUsername: old-user
+  imageFactoryPassword: old-pass
+  factories:
+    primary:
+      tokenFile: /run/secrets/primary-token
+`)
+
+		primary := cfg.Registries.GetPrimaryFactory()
+		assert.Equal(t, "/run/secrets/primary-token", primary.GetTokenFile())
+		assert.True(t, primary.RequiresAuth())
+		assert.Empty(t, primary.GetUsername())
+		assert.Empty(t, primary.GetPassword())
 	})
 
 	t.Run("per-factory env var wins over the configured primary credentials", func(t *testing.T) {

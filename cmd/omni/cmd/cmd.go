@@ -318,6 +318,7 @@ func defineStorageFlags(rootCmd *cobra.Command, b *FlagBinder, flagConfig *confi
 
 	b.StringSliceVar("storage.default.etcd.publicKeyFiles", &flagConfig.Storage.Default.Etcd.PublicKeyFiles, flagConfig.Storage.Default.Etcd.PublicKeyFiles)
 	b.StringVar("storage.sqlite.path", &flagConfig.Storage.Sqlite.Path)
+	//nolint:staticcheck
 	b.StringVar("storage.sqlite.experimentalBaseParams", &flagConfig.Storage.Sqlite.ExperimentalBaseParams)
 	b.StringVar("storage.sqlite.extraParams", &flagConfig.Storage.Sqlite.ExtraParams)
 	b.DurationVar("storage.sqlite.metrics.refreshInterval", &flagConfig.Storage.Sqlite.Metrics.RefreshInterval)
@@ -357,12 +358,16 @@ func defineRegistriesFlags(b *FlagBinder, flagConfig *config.Params) {
 	b.StringVar("registries.factories.primary.pxeURL", &primary.PxeURL)
 	b.StringVar("registries.factories.primary.username", &primary.Username)
 	b.StringVar("registries.factories.primary.password", &primary.Password)
+	b.StringVar("registries.factories.primary.tokenFile", &primary.TokenFile)
+	b.DurationVar("registries.factories.primary.machineTokenTTL", &primary.MachineTokenTTL)
 
 	secondary := &flagConfig.Registries.Factories.Secondary
 	b.StringVar("registries.factories.secondary.url", &secondary.Url)
 	b.StringVar("registries.factories.secondary.pxeURL", &secondary.PxeURL)
 	b.StringVar("registries.factories.secondary.username", &secondary.Username)
 	b.StringVar("registries.factories.secondary.password", &secondary.Password)
+	b.StringVar("registries.factories.secondary.tokenFile", &secondary.TokenFile)
+	b.DurationVar("registries.factories.secondary.machineTokenTTL", &secondary.MachineTokenTTL)
 
 	b.StringSliceVar("registries.mirrors", &flagConfig.Registries.Mirrors, flagConfig.Registries.Mirrors)
 }
